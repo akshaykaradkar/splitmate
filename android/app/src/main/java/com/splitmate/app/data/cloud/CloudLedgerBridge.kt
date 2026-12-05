@@ -1,6 +1,9 @@
 package com.splitmate.app.data.cloud
 
 import com.splitmate.app.data.CloudGroupLedgerDocument
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -22,6 +25,36 @@ class CloudLedgerBridge(
     )
 
     private val lastPushed = ConcurrentHashMap<String, Pair<String, Long>>()
+    private val failedWritesByGroup = ConcurrentHashMap<String, Int>()
+    private val _pendingUploadCount = MutableStateFlow(0)
+    val pendingUploadCount: StateFlow<Int> = _pendingUploadCount.asStateFlow()
+
+    suspend fun findGroupIdByCode(code6: String): String? = gateway.findGroupIdByCode(code6)
+
+    suspend fun discover(): List<CloudGroupRef>? = gateway.discoverGroups()
+
+    suspend fun join(ref: CloudGroupRef, timeoutMs: Long = 20_000L): Boolean =
+        gateway.joinGroup(ref, timeoutMs)
+
+    suspend fun leave(groupId: String): Boolean {
+        val ok = gateway.leaveGroup(groupId)
+        synchronized(failedWritesByGroup) {
+            failedWritesByGroup.remove(groupId)
+            _pendingUploadCount.value = failedWritesByGroup.values.sum()
+        }
+        return ok
+    }
+
+    private fun recordFailedWrites(groupId: String, count: Int) {
+        synchronized(failedWritesByGroup) {
+            if (count <= 0) {
+                failedWritesByGroup.remove(groupId)
+            } else {
+                failedWritesByGroup[groupId] = count
+            }
+            _pendingUploadCount.value = failedWritesByGroup.values.sum()
+        }
+    }
 
     fun snapshot(groupId: String): Snapshot? {
         val records = gateway.confirmedRecords(groupId) ?: return null
@@ -37,7 +70,10 @@ class CloudLedgerBridge(
         if (base == null) return null
         val mergedSplit = LedgerRecordCodec.split(merged)
         val rawDiff = LedgerRecordCodec.diff(base.split, mergedSplit)
-        if (rawDiff.isEmpty()) return true
+        if (rawDiff.isEmpty()) {
+            recordFailedWrites(groupId, 0)
+            return true
+        }
 
         val now = nowMs()
         val writes = rawDiff.filter { rec ->
@@ -56,6 +92,7 @@ class CloudLedgerBridge(
         val metaUnchanged = base.split?.keys?.get(LedgerRecordCodec.META_PATH) ==
             mergedSplit.keys[LedgerRecordCodec.META_PATH]
         if (writes.isEmpty() || (onlyMetaOrRevisions && metaUnchanged)) {
+            recordFailedWrites(groupId, 0)
             return true
         }
 
@@ -67,6 +104,7 @@ class CloudLedgerBridge(
                 lastPushed["$groupId|${rec.path}"] = key to pushedAt
             }
         }
+        recordFailedWrites(groupId, failed.size)
         return failed.isEmpty()
     }
 }

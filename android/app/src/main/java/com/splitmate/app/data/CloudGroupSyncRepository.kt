@@ -3,11 +3,16 @@ package com.splitmate.app.data
 import com.splitmate.app.ui.withDisplayNames
 import android.content.Context
 import com.splitmate.app.SplitMateMathEngine
+import com.splitmate.app.data.cloud.CloudGroupRef
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
@@ -15,6 +20,7 @@ import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
+import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.max
 
@@ -81,7 +87,8 @@ data class CloudGroupLedgerDocument(
 data class CloudRestoreSummary(
     val restoredJoinedGroupsCount: Int,
     val discoveredPendingInvitesCount: Int,
-    val memberPresenceByPhone: Map<String, Long> = emptyMap()
+    val memberPresenceByPhone: Map<String, Long> = emptyMap(),
+    val cloudRestoredGroupsCount: Int = 0
 )
 
 data class LocalTombstoneStore(
@@ -2283,38 +2290,59 @@ object CloudGroupSyncRepository {
         localUserPhone10: String,
         localUserName: String,
         localUserAvatarSeed: String = ""
-    ): CloudGroupLedgerDocument? = syncMutex.withLock {
-        val ctx = resolveContext(context)
+    ): CloudGroupLedgerDocument? {
+        val ctxPre = resolveContext(context)
         val normCode = normalizeJoinCode6(rawCode6)
+        val cleanExplicitGid = explicitGroupId.trim()
         val pointer = if (normCode.length == 6) fetchJoinCodePointer(normCode) else null
-        val targetGroupId = explicitGroupId.trim().ifBlank { pointer?.groupId.orEmpty() }
-        if (targetGroupId.isBlank()) return@withLock null
+        val pointerGid = pointer?.groupId?.trim().orEmpty()
+        val cloudGid = if (cleanExplicitGid.isBlank() && pointerGid.isBlank() && normCode.length == 6) {
+            runCatching { cloudLedger?.findGroupIdByCode(normCode) }.getOrNull()?.trim().orEmpty()
+        } else {
+            ""
+        }
+        val targetGroupId = cleanExplicitGid
+            .ifBlank { pointerGid }
+            .ifBlank { cloudGid }
+        if (targetGroupId.isBlank()) return null
 
-        val normPhone = PhoneIdentityValidator.normalizeIndianPhone10(localUserPhone10)
-            .ifBlank {
-                PhoneIdentityValidator.normalizeIndianPhone10(dao.getUserProfile()?.userPhone.orEmpty())
+        val isGroupLocalBeforeLock = dao.getGroupById(targetGroupId) != null
+        if (normCode.length == 6 && !isGroupLocalBeforeLock) {
+            runCatching {
+                cloudLedger?.join(CloudGroupRef(targetGroupId, normCode, "", ""))
             }
-        val cleanName = localUserName.trim().ifBlank { dao.getUserProfile()?.name?.trim().orEmpty() }.ifBlank { "Member" }
-        val cleanSeed = localUserAvatarSeed.trim().ifBlank {
-            dao.getUserProfile()?.avatarSeed?.trim().orEmpty()
-        }.ifBlank { "$cleanName|Neutral|open-peeps|Buckwheat" }
-
-        // Un-tombstone local phone if user is explicitly re-joining via Join Code
-        if (normPhone.length == 10) {
-            unTombstonePhones(ctx, targetGroupId, listOf(normPhone))
         }
 
-        val localProfile = dao.getUserProfile()
-        val localAvatarSeed = cleanSeed.ifBlank { localProfile?.avatarSeed?.trim().orEmpty() }
-        val topic = "splitmate_v2_grp_${sanitizeTopicKey(targetGroupId)}"
-        val (remoteDoc, _) = fetchRemoteGroupLedgerOutcome(
-            topic = topic,
-            localUserPhone10 = normPhone,
-            localUserAvatarSeed = localAvatarSeed
-        )
-        if (remoteDoc == null && dao.getGroupById(targetGroupId) == null) {
-            return@withLock null
-        }
+        return syncMutex.withLock {
+            val ctx = ctxPre ?: resolveContext(context)
+            val normPhone = PhoneIdentityValidator.normalizeIndianPhone10(localUserPhone10)
+                .ifBlank {
+                    PhoneIdentityValidator.normalizeIndianPhone10(dao.getUserProfile()?.userPhone.orEmpty())
+                }
+            val cleanName = localUserName.trim().ifBlank { dao.getUserProfile()?.name?.trim().orEmpty() }.ifBlank { "Member" }
+            val cleanSeed = localUserAvatarSeed.trim().ifBlank {
+                dao.getUserProfile()?.avatarSeed?.trim().orEmpty()
+            }.ifBlank { "$cleanName|Neutral|open-peeps|Buckwheat" }
+
+            // Un-tombstone local phone if user is explicitly re-joining via Join Code
+            if (normPhone.length == 10) {
+                unTombstonePhones(ctx, targetGroupId, listOf(normPhone))
+            }
+
+            val localProfile = dao.getUserProfile()
+            val localAvatarSeed = cleanSeed.ifBlank { localProfile?.avatarSeed?.trim().orEmpty() }
+            val topic = "splitmate_v2_grp_${sanitizeTopicKey(targetGroupId)}"
+            val (ntfyRemoteDoc, _) = fetchRemoteGroupLedgerOutcome(
+                topic = topic,
+                localUserPhone10 = normPhone,
+                localUserAvatarSeed = localAvatarSeed
+            )
+            val remoteDoc = ntfyRemoteDoc ?: runCatching {
+                cloudLedger?.snapshot(targetGroupId)?.doc
+            }.getOrNull()
+            if (remoteDoc == null && dao.getGroupById(targetGroupId) == null) {
+                return@withLock null
+            }
 
         if (remoteDoc != null) {
             val nowMs = System.currentTimeMillis()
@@ -2392,19 +2420,20 @@ object CloudGroupSyncRepository {
             )
         }
 
-        return@withLock syncGroupWithCloudInternal(
-            context = ctx,
-            dao = dao,
-            groupId = targetGroupId,
-            localUserPhone10 = normPhone,
-            localUserName = cleanName,
-            additionalTombstones = emptyMap(),
-            additionalDeletedMemberIds = emptyMap(),
-            additionalRemovedMemberPhones = emptyMap(),
-            additionalDeletedSettlementIds = emptyMap(),
-            forceIndexPush = true,
-            isLocalMutation = true
-        )
+            return@withLock syncGroupWithCloudInternal(
+                context = ctx,
+                dao = dao,
+                groupId = targetGroupId,
+                localUserPhone10 = normPhone,
+                localUserName = cleanName,
+                additionalTombstones = emptyMap(),
+                additionalDeletedMemberIds = emptyMap(),
+                additionalRemovedMemberPhones = emptyMap(),
+                additionalDeletedSettlementIds = emptyMap(),
+                forceIndexPush = true,
+                isLocalMutation = true
+            )
+        }
     }
 
     suspend fun syncGroupWithCloud(
@@ -2677,6 +2706,7 @@ object CloudGroupSyncRepository {
                 val pushMs = System.currentTimeMillis()
                 val docToPush = mergedDoc.copy(updatedAtEpochMs = pushMs)
                 pushNtfySnapshot(topic, encodeGroupLedgerDocument(docToPush))
+                runCatching { cloudBridge?.push(groupId, cloudBase, docToPush) }
                 val removedIdxEntry = CloudPhoneGroupIndexEntry(
                     groupId = groupId,
                     groupName = mergedDoc.group.name,
@@ -2688,6 +2718,7 @@ object CloudGroupSyncRepository {
                 pushPhoneIndexEntry(removedIdxEntry, normLocalPhone)
                 setLastPushedIndexStatus(ctx, groupId, normLocalPhone, "REMOVED")
             }
+            runCatching { cloudBridge?.leave(groupId) }
             setGroupPendingCloudPush(ctx, groupId, false)
             dao.deleteGroupCascade(groupId)
             return null
@@ -2978,14 +3009,51 @@ object CloudGroupSyncRepository {
         context: Context?,
         dao: SplitMateDao,
         phone10: String
-    ): CloudRestoreSummary = syncMutex.withLock {
-        val ctx = resolveContext(context)
-        val localProfile = dao.getUserProfile()
-        val normPhone = PhoneIdentityValidator.normalizeIndianPhone10(phone10)
+    ): CloudRestoreSummary {
+        val ctxPre = resolveContext(context)
+        val localProfilePre = dao.getUserProfile()
+        val normPhonePre = PhoneIdentityValidator.normalizeIndianPhone10(phone10)
             .ifBlank {
-                PhoneIdentityValidator.normalizeIndianPhone10(localProfile?.userPhone.orEmpty())
+                PhoneIdentityValidator.normalizeIndianPhone10(localProfilePre?.userPhone.orEmpty())
             }
-        val localName = localProfile?.name ?: "You"
+        val cloudBridge = cloudLedger
+        val cloudJoinedGids = Collections.synchronizedSet(LinkedHashSet<String>())
+        if (normPhonePre.length == 10 && cloudBridge != null) {
+            val localGroupIds = dao.getAllGroups().mapTo(HashSet()) { it.groupId }
+            val discoveredRefs = runCatching { cloudBridge.discover() }.getOrNull().orEmpty()
+            val toJoin = ArrayList<CloudGroupRef>()
+            for (ref in discoveredRefs) {
+                if (ref.groupId in localGroupIds) continue
+                if (isPhoneRemovedFromGroup(ctxPre, ref.groupId, normPhonePre)) {
+                    runCatching { cloudBridge.leave(ref.groupId) }
+                } else {
+                    toJoin.add(ref)
+                }
+            }
+            if (toJoin.isNotEmpty()) {
+                runCatching {
+                    withTimeoutOrNull(25_000L) {
+                        coroutineScope {
+                            toJoin.map { ref ->
+                                async {
+                                    val ok = runCatching { cloudBridge.join(ref) }.getOrDefault(false)
+                                    if (ok) cloudJoinedGids.add(ref.groupId)
+                                }
+                            }.awaitAll()
+                        }
+                    }
+                }
+            }
+        }
+
+        return syncMutex.withLock {
+            val ctx = ctxPre ?: resolveContext(context)
+            val localProfile = dao.getUserProfile()
+            val normPhone = PhoneIdentityValidator.normalizeIndianPhone10(phone10)
+                .ifBlank {
+                    PhoneIdentityValidator.normalizeIndianPhone10(localProfile?.userPhone.orEmpty())
+                }
+            val localName = localProfile?.name ?: "You"
 
         if (localProfile != null &&
             PhoneIdentityValidator.normalizeIndianPhone10(localProfile.userPhone) == normPhone
@@ -3072,6 +3140,47 @@ object CloudGroupSyncRepository {
             }
         }
 
+        // Restore any newly discovered Firebase trips not handled by ntfy index entries
+        var cloudRestored = 0
+        val syncedCloudGids = HashSet<String>()
+        val handledEntryGids = uniqueEntries.mapTo(HashSet()) { it.groupId }
+        val cloudCandidateGids = synchronized(cloudJoinedGids) { cloudJoinedGids.toList() }
+        for (cloudGid in cloudCandidateGids) {
+            if (cloudGid in handledEntryGids) continue
+            if (dao.getGroupById(cloudGid) != null) continue
+            if (normPhone.length == 10 && isPhoneRemovedFromGroup(ctx, cloudGid, normPhone)) {
+                runCatching { cloudBridge?.leave(cloudGid) }
+                dao.deleteGroupCascade(cloudGid)
+                continue
+            }
+
+            val syncedDoc = runCatching {
+                syncGroupWithCloudInternal(
+                    context = ctx,
+                    dao = dao,
+                    groupId = cloudGid,
+                    localUserPhone10 = normPhone,
+                    localUserName = localName,
+                    additionalTombstones = emptyMap(),
+                    additionalDeletedMemberIds = emptyMap(),
+                    additionalRemovedMemberPhones = emptyMap(),
+                    additionalDeletedSettlementIds = emptyMap(),
+                    forceIndexPush = false,
+                    isLocalMutation = false
+                )
+            }.getOrNull() ?: continue
+
+            syncedDoc.memberPresenceByPhone.forEach { (p, ts) ->
+                val normP = PhoneIdentityValidator.normalizeIndianPhone10(p)
+                if (normP.length == 10) {
+                    aggregatedPresence[normP] = max(aggregatedPresence[normP] ?: 0L, ts)
+                }
+            }
+            syncedCloudGids.add(cloudGid)
+            joined++
+            cloudRestored++
+        }
+
         // Also sync any existing local non-seed groups (including groups joined via 6-char Join Code even if phone index had not arrived yet)
         val remainingLocalGroups = dao.getAllGroups().filter { !it.isDemoSeed }
         for (localGroup in remainingLocalGroups) {
@@ -3079,7 +3188,7 @@ object CloudGroupSyncRepository {
                 dao.deleteGroupCascade(localGroup.groupId)
                 continue
             }
-            if (uniqueEntries.none { it.groupId == localGroup.groupId }) {
+            if (uniqueEntries.none { it.groupId == localGroup.groupId } && localGroup.groupId !in syncedCloudGids) {
                 val syncedDoc = runCatching {
                     syncGroupWithCloudInternal(
                         context = ctx,
@@ -3106,11 +3215,13 @@ object CloudGroupSyncRepository {
             }
         }
 
-        return@withLock CloudRestoreSummary(
-            restoredJoinedGroupsCount = joined,
-            discoveredPendingInvitesCount = pending,
-            memberPresenceByPhone = aggregatedPresence
-        )
+            return@withLock CloudRestoreSummary(
+                restoredJoinedGroupsCount = joined,
+                discoveredPendingInvitesCount = pending,
+                memberPresenceByPhone = aggregatedPresence,
+                cloudRestoredGroupsCount = cloudRestored
+            )
+        }
     }
 }
 

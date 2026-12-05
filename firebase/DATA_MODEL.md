@@ -1,6 +1,6 @@
-# SplitMate Firestore Data Model (Step 2)
+# SplitMate Firestore Data Model (Step 4)
 
-All monetary amounts are stored as integer paise (`int` / `Long`). Every write stamps `updatedAt` (or `claimedAt`) with Firestore `serverTimestamp()`. In Step 2, Firestore runs in parallel with the existing `ntfy.sh` relay (dual transport).
+All monetary amounts are stored as integer paise (`int` / `Long`). Every write stamps `updatedAt` (or `claimedAt`) with Firestore `serverTimestamp()`. In Step 4, Firestore runs in parallel with the existing `ntfy.sh` relay (dual transport) and supports full trip restore, join-by-code, join-code backfill, and leaving/removal.
 
 ## Top-level collections
 
@@ -24,6 +24,7 @@ All monetary amounts are stored as integer paise (`int` / `Long`). Every write s
   - `memberUids`: array of string UIDs (every active member's Firebase UID)
   - `organizerUids`: array of string UIDs (always non-empty subset of `memberUids`)
   - `joinProof`: string (the last 6-char code used when a member self-joins)
+  - `closed`: optional boolean (`true` when a sole member leaves/closes the trip, preventing restore)
   - `updatedAt`: server timestamp
 - `invites/{phone10}/groups/{gid}`
   - `groupName`: string
@@ -31,12 +32,19 @@ All monetary amounts are stored as integer paise (`int` / `Long`). Every write s
   - `joinCode6`: string (must match `groups/{gid}.joinCode6`)
   - `createdAt`: server timestamp
 
-## Attach flow (Step 2)
+## Attach, restore, join, leave, and backfill flows (Step 2 + Step 4)
 
 When signed in, each non-demo local group automatically attaches to `groups/{gid}`:
 1. Attempt self-join (`update` with `memberUids: arrayUnion(uid)`, `joinProof: joinCode6`, `updatedAt: serverTimestamp()`).
-2. If the group doc does not exist yet, create `groups/{gid}` with the signed-in user as sole member and organizer (and best-effort create `joinCodes/{joinCode6}`).
+2. If the group doc does not exist yet (for an existing local trip, never on a join-only flow), create `groups/{gid}` with the signed-in user as sole member and organizer (and best-effort create `joinCodes/{joinCode6}`).
 3. Attach four real-time snapshot listeners (`members`, `expenses`, `settlements`, `extras`) with `MetadataChanges.INCLUDE`. Records are read/written only when all four listeners hold server-confirmed (`!isFromCache`) snapshots.
+4. **Join-code backfill:** Once per process per group, when attach succeeds or listening starts for a cached group, check `joinCodes/{joinCode6}` on the server and create it if missing so existing trips become joinable by code.
+
+Additional Step 4 flows:
+- **Restore on new phone / reinstall:** Queries `groups` where `memberUids array-contains uid`, skipping `closed == true` and any group in the local pending-leave queue. Discovered trips not yet on the phone are attached in join-only mode (`tryJoin` only, never `tryCreate`) and synced into Room if not locally tombstoned as removed.
+- **Join by code:** Looks up `joinCodes/{code6}` in Firestore when no `ntfy` code pointer exists, joins the resolved `groups/{gid}` in join-only mode, and pulls the Firestore snapshot into the local merge.
+- **Leave / organizer removal:** Persists a per-UID pending-leave entry (`pendingLeave|{uid}`), detaches listeners, and removes `uid` from `groups/{gid}.memberUids` and `organizerUids` (promoting remaining members if `uid` was the last organizer, or setting `closed: true` if `uid` was the sole member). Retries offline leaves automatically on subsequent sync updates.
+- **Known limits:** Removing another member relies on the removed phone running an updated app to drop its own UID from `memberUids`. Solo trips are marked `closed: true` rather than deleted because `groups/{gid}` deletion is disallowed by security rules.
 
 ## Group subcollections (`groups/{gid}/...`)
 

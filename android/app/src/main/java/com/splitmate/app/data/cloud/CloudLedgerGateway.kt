@@ -27,4 +27,16 @@ interface CloudLedgerGateway {
 
     /** Writes (full overwrite per record). Returns the paths that FAILED (empty = all accepted). */
     suspend fun writeRecords(groupId: String, writes: List<CloudRecord>): Set<String>
+
+    /** Looks up a groupId in `joinCodes/{code6}`. Null when missing, offline, or signed out. */
+    suspend fun findGroupIdByCode(code6: String): String?
+
+    /** Discovers active (non-closed, non-pending-leave) groups for the signed-in user. Null on error or signed out. */
+    suspend fun discoverGroups(): List<CloudGroupRef>?
+
+    /** Attaches in join-only mode and waits until confirmed server records arrive. */
+    suspend fun joinGroup(ref: CloudGroupRef, timeoutMs: Long = 20_000L): Boolean
+
+    /** Removes the signed-in user from `groups/{groupId}` (or closes a solo group). Persists retry state if offline. */
+    suspend fun leaveGroup(groupId: String): Boolean
 }

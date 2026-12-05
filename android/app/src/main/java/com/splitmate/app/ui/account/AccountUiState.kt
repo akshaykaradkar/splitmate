@@ -12,16 +12,25 @@ sealed interface AccountUiState {
     data class Error(val message: String) : AccountUiState
 }
 
-fun liveSyncLine(status: LiveSyncStatus): String? = when (status) {
-    LiveSyncStatus.SignedOut -> null
-    is LiveSyncStatus.Active -> when {
-        status.totalGroups == 0 -> "Live sync is on. New trips will sync here."
-        status.readyGroups == status.totalGroups ->
-            if (status.totalGroups == 1) {
-                "Live sync is on for 1 trip."
-            } else {
-                "Live sync is on for ${status.totalGroups} trips."
-            }
-        else -> "Connecting live sync… ${status.readyGroups} of ${status.totalGroups} trips ready."
+fun liveSyncLine(status: LiveSyncStatus, notUploaded: Int = 0): String? {
+    val base = when (status) {
+        LiveSyncStatus.SignedOut -> return null
+        is LiveSyncStatus.Active -> when {
+            status.totalGroups == 0 -> "Live sync is on. New trips will sync here."
+            status.readyGroups == status.totalGroups ->
+                if (status.totalGroups == 1) {
+                    "Live sync is on for 1 trip."
+                } else {
+                    "Live sync is on for ${status.totalGroups} trips."
+                }
+            else -> "Connecting live sync… ${status.readyGroups} of ${status.totalGroups} trips ready."
+        }
     }
+    if (notUploaded <= 0) return base
+    val suffix = if (notUploaded == 1) {
+        " 1 record not uploaded yet."
+    } else {
+        " $notUploaded records not uploaded yet."
+    }
+    return base + suffix
 }

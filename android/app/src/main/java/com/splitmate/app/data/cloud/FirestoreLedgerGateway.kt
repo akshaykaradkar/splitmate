@@ -9,12 +9,14 @@ import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.ListenerRegistration
 import com.google.firebase.firestore.MetadataChanges
+import com.google.firebase.firestore.Source
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -39,15 +41,21 @@ class FirestoreLedgerGateway(
         private val COLLECTIONS = listOf("members", "expenses", "settlements", "extras")
         private val JOIN_CODE_REGEX = Regex("^[2-9A-HJ-NP-Z]{6}$")
         private const val PREFS_NAME = "splitmate_cloud_attach"
+        private const val PENDING_LEAVE_PREFIX = "pendingLeave|"
         private const val ATTACH_TIMEOUT_MS = 20_000L
         private const val TIMEOUT_BACKOFF_MS = 60_000L
         private const val FAILURE_BACKOFF_MS = 600_000L
+        private const val PENDING_LEAVE_RETRY_MS = 60_000L
+        private const val JOIN_POLL_INTERVAL_MS = 200L
         private const val BATCH_TIMEOUT_MS = 15_000L
         private const val SINGLE_WRITE_TIMEOUT_MS = 10_000L
         private const val BATCH_CHUNK_SIZE = 400
     }
 
-    private class GroupLink(@Volatile var ref: CloudGroupRef) {
+    private class GroupLink(
+        @Volatile var ref: CloudGroupRef,
+        @Volatile var joinOnly: Boolean = false
+    ) {
         val mirrors: Map<String, ConcurrentHashMap<String, Map<String, Any?>>> =
             COLLECTIONS.associateWith { ConcurrentHashMap() }
         val confirmed = ConcurrentHashMap<String, Boolean>()
@@ -77,7 +85,10 @@ class FirestoreLedgerGateway(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val lock = Any()
     private var currentUid: String? = null
+    private var lastPendingLeaveRetryAtMs: Long = 0L
     private val links = LinkedHashMap<String, GroupLink>()
+    private val pinned = LinkedHashMap<String, CloudGroupRef>()
+    private val joinCodeBackfilledGids = ConcurrentHashMap.newKeySet<String>()
 
     private val _remoteChanges = MutableSharedFlow<String>(
         extraBufferCapacity = 64,
@@ -88,11 +99,33 @@ class FirestoreLedgerGateway(
     private val _status = MutableStateFlow<LiveSyncStatus>(LiveSyncStatus.SignedOut)
     override val status: StateFlow<LiveSyncStatus> = _status.asStateFlow()
 
+    private fun pendingLeavesLocked(uid: String): Set<String> =
+        prefs.getStringSet("$PENDING_LEAVE_PREFIX$uid", emptySet())?.toHashSet() ?: emptySet()
+
+    private fun addPendingLeaveLocked(uid: String, groupId: String) {
+        val next = pendingLeavesLocked(uid).toHashSet()
+        if (next.add(groupId)) {
+            prefs.edit().putStringSet("$PENDING_LEAVE_PREFIX$uid", next).apply()
+        }
+    }
+
+    private fun removePendingLeave(uid: String, groupId: String) {
+        synchronized(lock) {
+            val next = pendingLeavesLocked(uid).toHashSet()
+            if (next.remove(groupId)) {
+                prefs.edit().putStringSet("$PENDING_LEAVE_PREFIX$uid", next).apply()
+            }
+        }
+    }
+
     override fun setGroups(uid: String?, groups: List<CloudGroupRef>) {
+        var pendingToRetry: List<String> = emptyList()
         synchronized(lock) {
             if (uid != currentUid) {
                 links.values.forEach { detachLocked(it) }
                 links.clear()
+                pinned.clear()
+                lastPendingLeaveRetryAtMs = 0L
                 currentUid = uid
             }
             if (uid == null) {
@@ -100,31 +133,69 @@ class FirestoreLedgerGateway(
                 return
             }
 
-            val desiredIds = groups.mapTo(HashSet()) { it.groupId }
+            val pending = pendingLeavesLocked(uid)
+            val passed = groups.filter { it.groupId !in pending }
+            val passedIds = passed.mapTo(HashSet()) { it.groupId }
+            val pinnedIter = pinned.keys.iterator()
+            while (pinnedIter.hasNext()) {
+                val gid = pinnedIter.next()
+                if (gid in passedIds || gid in pending) {
+                    pinnedIter.remove()
+                }
+            }
+
+            val desired = ArrayList<Pair<CloudGroupRef, Boolean>>(passed.size + pinned.size)
+            for (ref in passed) {
+                desired.add(ref to false)
+            }
+            for (ref in pinned.values) {
+                if (ref.groupId !in passedIds && ref.groupId !in pending) {
+                    desired.add(ref to true)
+                }
+            }
+
+            val desiredIds = desired.mapTo(HashSet()) { it.first.groupId }
             val removedKeys = links.keys.filter { it !in desiredIds }
             for (gid in removedKeys) {
                 links.remove(gid)?.let { detachLocked(it) }
             }
 
             val now = System.currentTimeMillis()
-            for (ref in groups) {
+            for ((ref, isJoinOnly) in desired) {
                 val existing = links[ref.groupId]
                 val link = if (existing != null) {
                     existing.ref = ref
+                    existing.joinOnly = isJoinOnly
                     existing
                 } else {
-                    GroupLink(ref).also { links[ref.groupId] = it }
+                    GroupLink(ref = ref, joinOnly = isJoinOnly).also { links[ref.groupId] = it }
                 }
-                val jobActive = link.attachJob?.isActive == true
-                if (!link.listening && !jobActive && now >= link.retryAtMs) {
-                    if (prefs.getBoolean("$uid|${ref.groupId}", false)) {
-                        startListeningLocked(link, uid)
-                    } else {
-                        link.attachJob = scope.launch { attach(link, uid) }
-                    }
-                }
+                startOrAttachLinkLocked(link, uid, now)
             }
             updateStatusLocked()
+
+            if (pending.isNotEmpty() && now - lastPendingLeaveRetryAtMs >= PENDING_LEAVE_RETRY_MS) {
+                lastPendingLeaveRetryAtMs = now
+                pendingToRetry = pending.toList()
+            }
+        }
+        if (uid != null && pendingToRetry.isNotEmpty()) {
+            scope.launch {
+                for (gid in pendingToRetry) {
+                    leaveGroupForUid(uid, gid)
+                }
+            }
+        }
+    }
+
+    private fun startOrAttachLinkLocked(link: GroupLink, uid: String, now: Long) {
+        val jobActive = link.attachJob?.isActive == true
+        if (!link.listening && !jobActive && now >= link.retryAtMs) {
+            if (prefs.getBoolean("$uid|${link.ref.groupId}", false)) {
+                startListeningLocked(link, uid)
+            } else {
+                link.attachJob = scope.launch { attach(link, uid) }
+            }
         }
     }
 
@@ -193,6 +264,217 @@ class FirestoreLedgerGateway(
             }
         }
         return failed
+    }
+
+    override suspend fun findGroupIdByCode(code6: String): String? {
+        val code = code6.trim().uppercase()
+        if (!JOIN_CODE_REGEX.matches(code)) return null
+        synchronized(lock) {
+            if (currentUid == null) return null
+        }
+        if (!com.splitmate.app.data.CloudGroupSyncRepository.isInternetAvailable(appContext)) return null
+        return try {
+            withTimeoutOrNull(ATTACH_TIMEOUT_MS) {
+                val snap = db.collection("joinCodes").document(code).get(Source.SERVER).awaitFirestore()
+                if (!snap.exists()) return@withTimeoutOrNull null
+                snap.getString("groupId")?.trim()?.takeIf { LedgerRecordCodec.isSafeId(it) }
+            }
+        } catch (c: CancellationException) {
+            throw c
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    override suspend fun discoverGroups(): List<CloudGroupRef>? {
+        val uid: String
+        val pending: Set<String>
+        synchronized(lock) {
+            uid = currentUid ?: return null
+            pending = pendingLeavesLocked(uid)
+        }
+        if (!com.splitmate.app.data.CloudGroupSyncRepository.isInternetAvailable(appContext)) return null
+        return try {
+            withTimeoutOrNull(ATTACH_TIMEOUT_MS) {
+                val snap = db.collection("groups")
+                    .whereArrayContains("memberUids", uid)
+                    .get(Source.SERVER)
+                    .awaitFirestore()
+                snap.documents.mapNotNull { doc ->
+                    if (doc.getBoolean("closed") == true) return@mapNotNull null
+                    val gid = doc.id
+                    if (!LedgerRecordCodec.isSafeId(gid) || gid in pending) return@mapNotNull null
+                    CloudGroupRef(
+                        groupId = gid,
+                        joinCode6 = doc.getString("joinCode6").orEmpty(),
+                        name = doc.getString("name").orEmpty(),
+                        currencyCode = doc.getString("currencyCode").orEmpty().ifBlank { "INR" }
+                    )
+                }
+            }
+        } catch (c: CancellationException) {
+            throw c
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    override suspend fun joinGroup(ref: CloudGroupRef, timeoutMs: Long): Boolean {
+        val gid = ref.groupId
+        val code = ref.joinCode6.trim().uppercase()
+        if (!JOIN_CODE_REGEX.matches(code) || !LedgerRecordCodec.isSafeId(gid)) return false
+        val normalizedRef = ref.copy(joinCode6 = code)
+
+        val uid: String
+        synchronized(lock) {
+            uid = currentUid ?: return false
+            val next = pendingLeavesLocked(uid).toHashSet()
+            if (next.remove(gid)) {
+                prefs.edit().putStringSet("$PENDING_LEAVE_PREFIX$uid", next).apply()
+            }
+            val existing = links[gid]
+            if (existing != null && existing.listening && COLLECTIONS.all { existing.confirmed[it] == true }) {
+                return true
+            }
+            val link = if (existing == null) {
+                pinned[gid] = normalizedRef
+                GroupLink(ref = normalizedRef, joinOnly = true).also { links[gid] = it }
+            } else {
+                existing.retryAtMs = 0L
+                if (existing.joinOnly) {
+                    pinned[gid] = normalizedRef
+                    existing.ref = normalizedRef
+                }
+                existing
+            }
+            startOrAttachLinkLocked(link, uid, System.currentTimeMillis())
+            updateStatusLocked()
+        }
+
+        val deadline = System.currentTimeMillis() + timeoutMs.coerceAtLeast(JOIN_POLL_INTERVAL_MS)
+        while (System.currentTimeMillis() < deadline) {
+            if (confirmedRecords(gid) != null) return true
+            val abortedOrFailed = synchronized(lock) {
+                if (currentUid != uid) true
+                else {
+                    val link = links[gid]
+                    link == null || (!link.listening && link.attachJob?.isActive != true)
+                }
+            }
+            if (abortedOrFailed) break
+            delay(JOIN_POLL_INTERVAL_MS)
+        }
+        if (confirmedRecords(gid) != null) return true
+
+        synchronized(lock) {
+            if (currentUid == uid) {
+                val removedPin = pinned.remove(gid) != null
+                if (removedPin || links[gid]?.joinOnly == true) {
+                    links.remove(gid)?.let { detachLocked(it) }
+                    updateStatusLocked()
+                }
+            }
+        }
+        return false
+    }
+
+    override suspend fun leaveGroup(groupId: String): Boolean {
+        val uid: String
+        synchronized(lock) {
+            uid = currentUid ?: return false
+            addPendingLeaveLocked(uid, groupId)
+            pinned.remove(groupId)
+            links.remove(groupId)?.let { detachLocked(it) }
+            prefs.edit().remove("$uid|$groupId").apply()
+            updateStatusLocked()
+        }
+        return leaveGroupForUid(uid, groupId)
+    }
+
+    private suspend fun leaveGroupForUid(uid: String, groupId: String): Boolean {
+        if (!LedgerRecordCodec.isSafeId(groupId)) {
+            removePendingLeave(uid, groupId)
+            return true
+        }
+        if (!com.splitmate.app.data.CloudGroupSyncRepository.isInternetAvailable(appContext)) {
+            return false
+        }
+        val succeeded = try {
+            withTimeoutOrNull(ATTACH_TIMEOUT_MS) {
+                val groupDoc = db.collection("groups").document(groupId)
+                val snap = try {
+                    groupDoc.get(Source.SERVER).awaitFirestore()
+                } catch (e: FirebaseFirestoreException) {
+                    if (e.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+                        return@withTimeoutOrNull true
+                    }
+                    throw e
+                }
+                if (!snap.exists()) return@withTimeoutOrNull true
+                val memberUids = (snap.get("memberUids") as? List<*>)
+                    ?.filterIsInstance<String>()
+                    .orEmpty()
+                if (uid !in memberUids) return@withTimeoutOrNull true
+
+                val remaining = memberUids.filter { it != uid }
+                if (remaining.isEmpty()) {
+                    groupDoc.update(
+                        mapOf(
+                            "closed" to true,
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    ).awaitFirestore()
+                } else {
+                    val organizerUids = (snap.get("organizerUids") as? List<*>)
+                        ?.filterIsInstance<String>()
+                        .orEmpty()
+                    val nextOrganizers = organizerUids.filter { it != uid }.ifEmpty { remaining }
+                    groupDoc.update(
+                        mapOf(
+                            "memberUids" to remaining,
+                            "organizerUids" to nextOrganizers,
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    ).awaitFirestore()
+                }
+                true
+            } == true
+        } catch (c: CancellationException) {
+            throw c
+        } catch (_: Throwable) {
+            false
+        }
+        if (succeeded) {
+            removePendingLeave(uid, groupId)
+        }
+        return succeeded
+    }
+
+    private fun maybeBackfillJoinCode(gid: String, rawCode: String) {
+        val code = rawCode.trim().uppercase()
+        if (!JOIN_CODE_REGEX.matches(code) || !LedgerRecordCodec.isSafeId(gid)) return
+        if (!joinCodeBackfilledGids.add(gid)) return
+        scope.launch {
+            try {
+                if (!com.splitmate.app.data.CloudGroupSyncRepository.isInternetAvailable(appContext)) return@launch
+                withTimeoutOrNull(SINGLE_WRITE_TIMEOUT_MS) {
+                    val docRef = db.collection("joinCodes").document(code)
+                    val snap = docRef.get(Source.SERVER).awaitFirestore()
+                    if (!snap.exists()) {
+                        docRef.set(
+                            mapOf(
+                                "groupId" to gid,
+                                "createdAt" to FieldValue.serverTimestamp()
+                            )
+                        ).awaitFirestore()
+                    }
+                }
+            } catch (c: CancellationException) {
+                throw c
+            } catch (_: Throwable) {
+                // Best-effort join code backfill
+            }
+        }
     }
 
     private suspend fun attach(link: GroupLink, uid: String) {
@@ -276,10 +558,12 @@ class FirestoreLedgerGateway(
             withTimeoutOrNull(ATTACH_TIMEOUT_MS) {
                 if (tryJoin()) {
                     true
-                } else if (tryCreate()) {
+                } else if (!link.joinOnly && tryCreate()) {
                     true
-                } else {
+                } else if (!link.joinOnly) {
                     tryJoin()
+                } else {
+                    false
                 }
             }
         } catch (c: CancellationException) {
@@ -295,6 +579,7 @@ class FirestoreLedgerGateway(
             when (outcome) {
                 true -> {
                     prefs.edit().putBoolean("$uid|$gid", true).apply()
+                    maybeBackfillJoinCode(gid, code)
                     startListeningLocked(link, uid)
                 }
                 null -> link.retryAtMs = now + TIMEOUT_BACKOFF_MS
@@ -306,6 +591,7 @@ class FirestoreLedgerGateway(
 
     private fun startListeningLocked(link: GroupLink, uid: String) {
         val gid = link.ref.groupId
+        maybeBackfillJoinCode(gid, link.ref.joinCode6)
         val groupDoc = db.collection("groups").document(gid)
         link.listening = true
 

@@ -552,4 +552,86 @@ describe('SplitMate Firestore rules', () => {
     await assertSucceeds(setDoc(doc(bobDb, 'groups/g_step2/extras', 'meta'), metaPayload));
     await assertFails(getDoc(doc(charlieDb, 'groups/g_step2/extras', 'meta')));
   });
+
+  it('Step 4 restore, leave, closure, and joinCodes backfill rules hold', async () => {
+    // 1. Member can list own groups via array-contains uid; non-member query for another uid fails.
+    await seedGroup({
+      gid: 'g_r1',
+      memberUids: ['alice', 'bob'],
+      organizerUids: ['alice'],
+      joinCode6: 'AB34CD'
+    });
+    const aliceDb = authed('alice');
+    const bobDb = authed('bob');
+    const charlieDb = authed('charlie');
+
+    await assertSucceeds(getDocs(query(collection(bobDb, 'groups'), where('memberUids', 'array-contains', 'bob'))));
+    await assertFails(getDocs(query(collection(charlieDb, 'groups'), where('memberUids', 'array-contains', 'alice'))));
+
+    // 2. Existing member re-joining via update passes memberUpdate; non-member without code fails.
+    await assertSucceeds(updateDoc(doc(bobDb, 'groups', 'g_r1'), {
+      memberUids: ['alice', 'bob'],
+      joinProof: 'AB34CD',
+      updatedAt: serverTimestamp()
+    }));
+
+    // 3. Non-creator member can create joinCodes/{code} for the group's code, cannot for another code.
+    await assertSucceeds(setDoc(doc(bobDb, 'joinCodes', 'AB34CD'), {
+      groupId: 'g_r1',
+      createdAt: serverTimestamp()
+    }));
+    await assertFails(setDoc(doc(bobDb, 'joinCodes', 'ZZ99ZZ'), {
+      groupId: 'g_r1',
+      createdAt: serverTimestamp()
+    }));
+
+    // 4. Leave as non-organizer; as one of two organizers; as sole organizer promoting the rest;
+    //    and denied when organizerUids would become empty.
+    await seedGroup({
+      gid: 'g_r2',
+      memberUids: ['alice', 'bob', 'dave'],
+      organizerUids: ['alice', 'bob'],
+      joinCode6: 'CD56EF'
+    });
+    const daveDb = authed('dave');
+    await assertSucceeds(updateDoc(doc(daveDb, 'groups', 'g_r2'), {
+      memberUids: ['alice', 'bob'],
+      organizerUids: ['alice', 'bob'],
+      updatedAt: serverTimestamp()
+    }));
+    await assertSucceeds(updateDoc(doc(bobDb, 'groups', 'g_r2'), {
+      memberUids: ['alice'],
+      organizerUids: ['alice'],
+      updatedAt: serverTimestamp()
+    }));
+
+    await seedGroup({
+      gid: 'g_r3',
+      memberUids: ['alice', 'bob', 'charlie'],
+      organizerUids: ['alice'],
+      joinCode6: 'EF78GH'
+    });
+    await assertFails(updateDoc(doc(aliceDb, 'groups', 'g_r3'), {
+      memberUids: ['bob', 'charlie'],
+      organizerUids: [],
+      updatedAt: serverTimestamp()
+    }));
+    await assertSucceeds(updateDoc(doc(aliceDb, 'groups', 'g_r3'), {
+      memberUids: ['bob', 'charlie'],
+      organizerUids: ['bob', 'charlie'],
+      updatedAt: serverTimestamp()
+    }));
+
+    // 5. Sole member sets closed: true (memberUpdate / organizerUpdate).
+    await seedGroup({
+      gid: 'g_solo',
+      memberUids: ['alice'],
+      organizerUids: ['alice'],
+      joinCode6: 'GH92JK'
+    });
+    await assertSucceeds(updateDoc(doc(aliceDb, 'groups', 'g_solo'), {
+      closed: true,
+      updatedAt: serverTimestamp()
+    }));
+  });
 });

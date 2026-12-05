@@ -115,6 +115,15 @@ class SplitMateV250LiveSyncViewModelTest {
             "Connecting live sync… 1 of 3 trips ready.",
             liveSyncLine(LiveSyncStatus.Active(readyGroups = 1, totalGroups = 3))
         )
+        assertNull(liveSyncLine(LiveSyncStatus.SignedOut, notUploaded = 2))
+        assertEquals(
+            "Live sync is on for 2 trips. 1 record not uploaded yet.",
+            liveSyncLine(LiveSyncStatus.Active(readyGroups = 2, totalGroups = 2), notUploaded = 1)
+        )
+        assertEquals(
+            "Live sync is on for 2 trips. 3 records not uploaded yet.",
+            liveSyncLine(LiveSyncStatus.Active(readyGroups = 2, totalGroups = 2), notUploaded = 3)
+        )
     }
 
     @Test

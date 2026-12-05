@@ -1,0 +1,568 @@
+package com.splitmate.app
+
+import android.content.Context
+import androidx.room.Room
+import androidx.test.core.app.ApplicationProvider
+import com.splitmate.app.data.CloudGroupLedgerDocument
+import com.splitmate.app.data.CloudGroupSyncRepository
+import com.splitmate.app.data.ExpenseEntity
+import com.splitmate.app.data.ExpenseGroupEntity
+import com.splitmate.app.data.ExpenseSplitEntity
+import com.splitmate.app.data.GroupMemberEntity
+import com.splitmate.app.data.SplitMateDao
+import com.splitmate.app.data.SplitMateRoomDatabase
+import com.splitmate.app.data.UserProfileEntity
+import com.splitmate.app.data.cloud.AccountSession
+import com.splitmate.app.data.cloud.AuthGateway
+import com.splitmate.app.data.cloud.CloudGroupRef
+import com.splitmate.app.data.cloud.CloudLedgerBridge
+import com.splitmate.app.data.cloud.LedgerRecordCodec
+import com.splitmate.app.data.cloud.LiveSyncStatus
+import com.splitmate.app.data.cloud.SignInResult
+import com.splitmate.app.ui.SplitMateViewModel
+import com.splitmate.app.ui.account.liveSyncLine
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
+import org.junit.After
+import org.junit.Before
+import org.junit.Test
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+/**
+ * Step 4 tests: restore via Firebase discover/join, join by code fallback, leave/removal closure,
+ * offline leave retry, pendingUploadCount tracking, and liveSyncLine failure suffix.
+ */
+@OptIn(ExperimentalCoroutinesApi::class)
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
+class SplitMateV250CloudRestoreJoinLeaveTest {
+
+    private val context: Context = ApplicationProvider.getApplicationContext()
+    private val phoneA = "9876543210"
+    private val phoneB = "9876543211"
+    private val openDbs = mutableListOf<SplitMateRoomDatabase>()
+    private val testDispatcher = StandardTestDispatcher()
+
+    private lateinit var server: FakeCloudServer
+    private lateinit var gateway: FakeCloudLedgerGateway
+
+    private class FakeAuth(initial: AccountSession? = null) : AuthGateway {
+        private val _session = MutableStateFlow(initial)
+        override val session: StateFlow<AccountSession?> = _session.asStateFlow()
+        override suspend fun signInWithGoogle(activityContext: Context): SignInResult = SignInResult.Cancelled
+        override suspend fun signOut() {
+            _session.value = null
+        }
+
+        fun emit(session: AccountSession?) {
+            _session.value = session
+        }
+    }
+
+    @Before
+    fun setup() {
+        CloudGroupSyncRepository.resetInMemoryStateForTests()
+        CloudGroupSyncRepository.ntfyDisabledForTests = true
+        CloudGroupSyncRepository.init(context)
+        server = FakeCloudServer()
+        gateway = FakeCloudLedgerGateway(server)
+    }
+
+    @After
+    fun tearDown() {
+        CloudGroupSyncRepository.cloudLedger = null
+        CloudGroupSyncRepository.ntfyDisabledForTests = false
+        CloudGroupSyncRepository.resetInMemoryStateForTests()
+        openDbs.forEach { it.close() }
+        openDbs.clear()
+    }
+
+    private fun newDb(): SplitMateDao {
+        val db = Room.inMemoryDatabaseBuilder(context, SplitMateRoomDatabase::class.java)
+            .setQueryExecutor { it.run() }
+            .setTransactionExecutor { it.run() }
+            .allowMainThreadQueries()
+            .build()
+        openDbs.add(db)
+        return db.dao()
+    }
+
+    private fun sampleLedgerDoc(
+        groupId: String,
+        groupName: String,
+        joinCode6: String,
+        expenseId: String = "exp_$groupId"
+    ): CloudGroupLedgerDocument {
+        val group = ExpenseGroupEntity(groupId, groupName, "INR", "Terrain", false, 1000L)
+        val members = listOf(
+            GroupMemberEntity("m_a_$groupId", groupId, "Alice", "a", isCurrentUser = true, upiId = "${phoneA}@upi", userPhone = phoneA),
+            GroupMemberEntity("m_b_$groupId", groupId, "Bob", "b", isCurrentUser = false, upiId = "${phoneB}@upi", userPhone = phoneB)
+        )
+        val exp = ExpenseEntity(
+            expenseId = expenseId,
+            groupId = groupId,
+            title = "Stay",
+            payerId = "m_a_$groupId",
+            baseSubtotalCents = 8000L,
+            taxCents = 0L,
+            tipCents = 0L,
+            totalAmountCents = 8000L,
+            lockedMultiplier = 1.0,
+            unassignedBaseCents = 0L,
+            currencyCode = "INR",
+            lockedExchangeRate = 1.0,
+            syncStatus = "SYNCED",
+            createdAt = 2000L
+        )
+        val splits = listOf(
+            ExpenseSplitEntity("sp_1_$groupId", expenseId, "m_a_$groupId", 4000L, 4000L),
+            ExpenseSplitEntity("sp_2_$groupId", expenseId, "m_b_$groupId", 4000L, 4000L)
+        )
+        return CloudGroupLedgerDocument(
+            group = group,
+            members = members,
+            expenses = listOf(exp),
+            splits = splits,
+            settlements = emptyList(),
+            updatedAtEpochMs = 3000L,
+            joinCode6 = joinCode6
+        )
+    }
+
+    private fun seedTripOnServer(
+        groupId: String,
+        groupName: String,
+        joinCode6: String,
+        memberUids: List<String>,
+        organizerUids: List<String> = listOf(memberUids.first()),
+        closed: Boolean = false
+    ) {
+        server.seedGroupDoc(
+            groupId = groupId,
+            name = groupName,
+            currencyCode = "INR",
+            joinCode6 = joinCode6,
+            memberUids = memberUids,
+            organizerUids = organizerUids,
+            closed = closed,
+            publishJoinCode = true
+        )
+        val split = LedgerRecordCodec.split(sampleLedgerDoc(groupId, groupName, joinCode6))
+        server.write(groupId, split.records.values.toList())
+    }
+
+    private fun TestScope.awaitUntil(message: String, predicate: () -> Boolean) {
+        val deadline = System.currentTimeMillis() + 5_000L
+        while (System.currentTimeMillis() < deadline) {
+            advanceUntilIdle()
+            if (predicate()) return
+            Thread.sleep(20L)
+        }
+        advanceUntilIdle()
+        assertTrue(predicate(), message)
+    }
+
+    @Test
+    fun `RJ_01 second phone with empty DB restores a trip via discover and marks current user by phone`() = runBlocking {
+        seedTripOnServer(
+            groupId = "grp_restore_1",
+            groupName = "Spiti Valley",
+            joinCode6 = "AB34CD",
+            memberUids = listOf("uid_a", "uid_b")
+        )
+        gateway.uid = "uid_b"
+        CloudGroupSyncRepository.cloudLedger = CloudLedgerBridge(gateway)
+
+        val phoneBDao = newDb()
+        val summary = CloudGroupSyncRepository.restoreAndSyncAllForVerifiedPhone(
+            context = context,
+            dao = phoneBDao,
+            phone10 = phoneB
+        )
+
+        assertEquals(1, summary.cloudRestoredGroupsCount)
+        assertEquals(1, summary.restoredJoinedGroupsCount)
+
+        val restoredGroup = phoneBDao.getGroupById("grp_restore_1")
+        assertNotNull(restoredGroup)
+        assertEquals("Spiti Valley", restoredGroup!!.name)
+
+        val members = phoneBDao.getMembersForGroup("grp_restore_1")
+        assertEquals(2, members.size)
+        val bob = members.first { it.userPhone == phoneB }
+        val alice = members.first { it.userPhone == phoneA }
+        assertTrue(bob.isCurrentUser)
+        assertFalse(alice.isCurrentUser)
+
+        val expenses = phoneBDao.getExpensesForGroup("grp_restore_1")
+        assertEquals(1, expenses.size)
+        assertEquals(8000L, expenses.single().totalAmountCents)
+        assertEquals(2, phoneBDao.getSplitsForGroup("grp_restore_1").size)
+    }
+
+    @Test
+    fun `RJ_02 closed trips and pending-leave trips are not restored`() = runBlocking {
+        seedTripOnServer(
+            groupId = "grp_closed",
+            groupName = "Closed Trip",
+            joinCode6 = "CD56EF",
+            memberUids = listOf("uid_b"),
+            closed = true
+        )
+        seedTripOnServer(
+            groupId = "grp_leaving",
+            groupName = "Leaving Trip",
+            joinCode6 = "EF78GH",
+            memberUids = listOf("uid_a", "uid_b")
+        )
+        seedTripOnServer(
+            groupId = "grp_active",
+            groupName = "Active Trip",
+            joinCode6 = "GH92JK",
+            memberUids = listOf("uid_a", "uid_b")
+        )
+        gateway.uid = "uid_b"
+        gateway.pendingLeaveGroupIds.add("grp_leaving")
+        CloudGroupSyncRepository.cloudLedger = CloudLedgerBridge(gateway)
+
+        val dao = newDb()
+        val summary = CloudGroupSyncRepository.restoreAndSyncAllForVerifiedPhone(
+            context = context,
+            dao = dao,
+            phone10 = phoneB
+        )
+
+        assertEquals(1, summary.cloudRestoredGroupsCount)
+        assertNull(dao.getGroupById("grp_closed"))
+        assertNull(dao.getGroupById("grp_leaving"))
+        assertNotNull(dao.getGroupById("grp_active"))
+    }
+
+    @Test
+    fun `RJ_03 locally tombstoned removed trip is not restored and cloud leave is called`() = runBlocking {
+        seedTripOnServer(
+            groupId = "grp_removed",
+            groupName = "Removed Trip",
+            joinCode6 = "JK23MN",
+            memberUids = listOf("uid_a", "uid_b")
+        )
+        CloudGroupSyncRepository.recordLocalTombstones(
+            context = context,
+            groupId = "grp_removed",
+            removedMemberPhones = mapOf(phoneB to 5000L)
+        )
+        gateway.uid = "uid_b"
+        CloudGroupSyncRepository.cloudLedger = CloudLedgerBridge(gateway)
+
+        val dao = newDb()
+        val summary = CloudGroupSyncRepository.restoreAndSyncAllForVerifiedPhone(
+            context = context,
+            dao = dao,
+            phone10 = phoneB
+        )
+
+        assertEquals(0, summary.cloudRestoredGroupsCount)
+        assertNull(dao.getGroupById("grp_removed"))
+        assertTrue("grp_removed" in gateway.leaveGroupCalls)
+        assertEquals(listOf("uid_a"), server.groupDoc("grp_removed")?.memberUids)
+    }
+
+    @Test
+    fun `RJ_04 join by code with no ntfy pointer resolves through joinCodes map and pulls ledger`() = runBlocking {
+        seedTripOnServer(
+            groupId = "grp_code_1",
+            groupName = "Coorg",
+            joinCode6 = "MN45PQ",
+            memberUids = listOf("uid_a")
+        )
+        gateway.uid = "uid_c"
+        CloudGroupSyncRepository.cloudLedger = CloudLedgerBridge(gateway)
+
+        val dao = newDb()
+        val phoneC = "9876543212"
+        val doc = CloudGroupSyncRepository.joinGroupByCodeFromCloud(
+            context = context,
+            dao = dao,
+            rawCode6 = "mn45-pq",
+            localUserPhone10 = phoneC,
+            localUserName = "Charlie"
+        )
+
+        assertNotNull(doc)
+        assertEquals("grp_code_1", doc!!.group.groupId)
+        assertEquals(listOf("uid_a", "uid_c"), server.groupDoc("grp_code_1")?.memberUids)
+        assertNotNull(dao.getGroupById("grp_code_1"))
+        assertEquals(1, dao.getExpensesForGroup("grp_code_1").size)
+        assertTrue(dao.getMembersForGroup("grp_code_1").any { it.userPhone == phoneC && it.isCurrentUser })
+    }
+
+    @Test
+    fun `RJ_05 join with wrong code or unknown gid creates no group on server and returns null`() = runBlocking {
+        seedTripOnServer(
+            groupId = "grp_real",
+            groupName = "Goa",
+            joinCode6 = "PQ67RS",
+            memberUids = listOf("uid_a")
+        )
+        gateway.uid = "uid_c"
+        CloudGroupSyncRepository.cloudLedger = CloudLedgerBridge(gateway)
+        val dao = newDb()
+
+        val unknownCode = CloudGroupSyncRepository.joinGroupByCodeFromCloud(
+            context = context,
+            dao = dao,
+            rawCode6 = "ZZ99ZZ",
+            localUserPhone10 = "9876543212",
+            localUserName = "Charlie"
+        )
+        assertNull(unknownCode)
+
+        val wrongCodeExplicit = CloudGroupSyncRepository.joinGroupByCodeFromCloud(
+            context = context,
+            dao = dao,
+            rawCode6 = "WR23NG",
+            explicitGroupId = "grp_missing",
+            localUserPhone10 = "9876543212",
+            localUserName = "Charlie"
+        )
+        assertNull(wrongCodeExplicit)
+        assertNull(server.groupDoc("grp_missing"))
+        assertTrue(server.records("grp_missing").isEmpty())
+    }
+
+    @Test
+    fun `RJ_06 leave removes non-organizer, promotes remaining when sole organizer leaves, and closes solo trip`() =
+        runBlocking {
+            // 1. Non-organizer leaves
+            server.seedGroupDoc(
+                groupId = "grp_l1",
+                joinCode6 = "RS89TV",
+                memberUids = listOf("uid_a", "uid_b"),
+                organizerUids = listOf("uid_a")
+            )
+            gateway.uid = "uid_b"
+            assertTrue(gateway.leaveGroup("grp_l1"))
+            val doc1 = server.groupDoc("grp_l1")!!
+            assertEquals(listOf("uid_a"), doc1.memberUids)
+            assertEquals(listOf("uid_a"), doc1.organizerUids)
+            assertFalse(doc1.closed)
+
+            // 2. Sole organizer leaves -> remaining members promoted so organizerUids stays non-empty
+            server.seedGroupDoc(
+                groupId = "grp_l2",
+                joinCode6 = "TV23WX",
+                memberUids = listOf("uid_a", "uid_b", "uid_c"),
+                organizerUids = listOf("uid_a")
+            )
+            gateway.uid = "uid_a"
+            assertTrue(gateway.leaveGroup("grp_l2"))
+            val doc2 = server.groupDoc("grp_l2")!!
+            assertEquals(listOf("uid_b", "uid_c"), doc2.memberUids)
+            assertEquals(listOf("uid_b", "uid_c"), doc2.organizerUids)
+            assertFalse(doc2.closed)
+
+            // 3. Sole member leaves -> marked closed = true
+            server.seedGroupDoc(
+                groupId = "grp_l3",
+                joinCode6 = "WX45YZ",
+                memberUids = listOf("uid_a"),
+                organizerUids = listOf("uid_a")
+            )
+            gateway.uid = "uid_a"
+            assertTrue(gateway.leaveGroup("grp_l3"))
+            val doc3 = server.groupDoc("grp_l3")!!
+            assertTrue(doc3.closed)
+        }
+
+    @Test
+    fun `RJ_07 leave while offline stays pending and completes on retry`() = runBlocking {
+        server.seedGroupDoc(
+            groupId = "grp_offline_leave",
+            joinCode6 = "YZ67AB",
+            memberUids = listOf("uid_a", "uid_b"),
+            organizerUids = listOf("uid_a")
+        )
+        gateway.uid = "uid_b"
+        gateway.online = false
+
+        assertFalse(gateway.leaveGroup("grp_offline_leave"))
+        assertTrue("grp_offline_leave" in gateway.pendingLeaveGroupIds)
+        assertEquals(listOf("uid_a", "uid_b"), server.groupDoc("grp_offline_leave")?.memberUids)
+
+        gateway.online = true
+        gateway.setGroups("uid_b", emptyList())
+
+        assertFalse("grp_offline_leave" in gateway.pendingLeaveGroupIds)
+        assertEquals(listOf("uid_a"), server.groupDoc("grp_offline_leave")?.memberUids)
+    }
+
+    @Test
+    fun `RJ_08 removed-user branch pushes removal to server and calls leave`() = runBlocking {
+        val dao = newDb()
+        val gid = "grp_remove_push"
+        dao.insertGroup(ExpenseGroupEntity(gid, "Goa", "INR", "Flight", false, 1000L))
+        dao.insertMembers(
+            listOf(
+                GroupMemberEntity("m_a", gid, "Alice", "a", isCurrentUser = false, upiId = "${phoneA}@upi", userPhone = phoneA),
+                GroupMemberEntity("m_b", gid, "Bob", "b", isCurrentUser = true, upiId = "${phoneB}@upi", userPhone = phoneB)
+            )
+        )
+        server.seedGroupDoc(
+            groupId = gid,
+            joinCode6 = CloudGroupSyncRepository.deriveGroupJoinCode6(gid),
+            memberUids = listOf("uid_a", "uid_b"),
+            organizerUids = listOf("uid_a")
+        )
+        gateway.uid = "uid_b"
+        val bridge = CloudLedgerBridge(gateway)
+        CloudGroupSyncRepository.cloudLedger = bridge
+
+        // Initial online sync puts members and meta on server cleanly
+        CloudGroupSyncRepository.syncGroupWithCloud(
+            context = context,
+            dao = dao,
+            groupId = gid,
+            localUserPhone10 = phoneB,
+            localUserName = "Bob",
+            isLocalMutation = true
+        )
+        assertTrue("members/m_b" in server.records(gid))
+
+        // Bob leaves
+        val res = CloudGroupSyncRepository.syncGroupWithCloud(
+            context = context,
+            dao = dao,
+            groupId = gid,
+            localUserPhone10 = phoneB,
+            localUserName = "Bob",
+            additionalDeletedMemberIds = mapOf("m_b" to 9000L),
+            additionalRemovedMemberPhones = mapOf(phoneB to 9000L),
+            isLocalMutation = true
+        )
+
+        assertNull(res)
+        assertTrue(gid in gateway.leaveGroupCalls)
+        assertEquals(listOf("uid_a"), server.groupDoc(gid)?.memberUids)
+        val serverDocAfterLeave = LedgerRecordCodec.join(gid, server.records(gid))
+        assertNotNull(serverDocAfterLeave)
+        assertTrue(phoneB in serverDocAfterLeave!!.removedMemberPhones)
+        assertTrue("m_b" in serverDocAfterLeave.deletedMemberIds)
+        assertNull(dao.getGroupById(gid))
+    }
+
+    @Test
+    fun `RJ_09 pendingUploadCount tracks failed writes, clears on success, and drops on leave`() = runBlocking {
+        val gid = "grp_fail_track"
+        server.seedGroupDoc(gid, joinCode6 = "BC34DE", memberUids = listOf("uid_a"))
+        val doc = sampleLedgerDoc(gid, "Hampi", "BC34DE")
+        val bridge = CloudLedgerBridge(gateway)
+        gateway.uid = "uid_a"
+
+        server.failingPaths.add("expenses/exp_$gid")
+        server.failingPaths.add("members/m_b_$gid")
+        val base = bridge.snapshot(gid)
+        val okFirst = bridge.push(gid, base, doc)
+        assertEquals(false, okFirst)
+        assertEquals(2, bridge.pendingUploadCount.value)
+
+        // Fixing one failure leaves 1 failing
+        server.failingPaths.remove("members/m_b_$gid")
+        bridge.push(gid, bridge.snapshot(gid), doc)
+        assertEquals(1, bridge.pendingUploadCount.value)
+
+        // Fixing remaining failure returns count to 0
+        server.failingPaths.clear()
+        val okRecovered = bridge.push(gid, bridge.snapshot(gid), doc)
+        assertEquals(true, okRecovered)
+        assertEquals(0, bridge.pendingUploadCount.value)
+
+        // New failure is cleared when leaving the group
+        val docEdited = doc.copy(group = doc.group.copy(name = "Hampi Updated"), updatedAtEpochMs = 4000L)
+        server.failingPaths.add("extras/meta")
+        bridge.push(gid, bridge.snapshot(gid), docEdited)
+        assertEquals(1, bridge.pendingUploadCount.value)
+        bridge.leave(gid)
+        assertEquals(0, bridge.pendingUploadCount.value)
+    }
+
+    @Test
+    fun `RJ_10 liveSyncLine formats failure suffix cleanly and ViewModel auto-restores on sign-in`() {
+        assertEquals(
+            "Live sync is on for 1 trip.",
+            liveSyncLine(LiveSyncStatus.Active(1, 1), notUploaded = 0)
+        )
+        assertEquals(
+            "Live sync is on for 1 trip. 1 record not uploaded yet.",
+            liveSyncLine(LiveSyncStatus.Active(1, 1), notUploaded = 1)
+        )
+        assertEquals(
+            "Connecting live sync… 1 of 2 trips ready. 4 records not uploaded yet.",
+            liveSyncLine(LiveSyncStatus.Active(1, 2), notUploaded = 4)
+        )
+        assertNull(liveSyncLine(LiveSyncStatus.SignedOut, notUploaded = 3))
+
+        Dispatchers.setMain(testDispatcher)
+        try {
+            runTest(testDispatcher) {
+                seedTripOnServer(
+                    groupId = "grp_vm_restore",
+                    groupName = "Ladakh",
+                    joinCode6 = "DE56FG",
+                    memberUids = listOf("uid_a", "uid_b")
+                )
+                val dao = newDb()
+                dao.upsertUserProfile(
+                    UserProfileEntity(
+                        name = "Bob",
+                        avatarSeed = "Bob|Neutral|open-peeps|Buckwheat",
+                        countryName = "India",
+                        currencyCode = "INR",
+                        currencySymbol = "₹",
+                        upiId = "${phoneB}@upi",
+                        userPhone = phoneB,
+                        isPhoneVerified = true
+                    )
+                )
+                val auth = FakeAuth(null)
+                val vm = SplitMateViewModel(
+                    dao = dao,
+                    ioDispatcher = testDispatcher,
+                    appContext = context,
+                    authGateway = auth,
+                    cloudLedgerGateway = gateway
+                )
+                advanceUntilIdle()
+                assertTrue(vm.uiState.value.groups.none { it.groupId == "grp_vm_restore" })
+
+                auth.emit(AccountSession("uid_b", "Bob", "bob@example.com"))
+                awaitUntil("Expected ViewModel to auto-restore Ladakh on Google sign-in") {
+                    vm.uiState.value.groups.any { it.groupId == "grp_vm_restore" } &&
+                        vm.uiState.value.statusBannerMessage == "Restored 1 trip from your Google account"
+                }
+                assertEquals(
+                    "Restored 1 trip from your Google account",
+                    vm.uiState.value.statusBannerMessage
+                )
+            }
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+}

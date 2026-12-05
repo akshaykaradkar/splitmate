@@ -32,6 +32,7 @@ import java.net.URLEncoder
 import java.util.Base64
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
 
@@ -538,6 +539,8 @@ class SplitMateViewModel(
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    private val leavingCloudRefs = ConcurrentHashMap<String, com.splitmate.app.data.cloud.CloudGroupRef>()
+
     @Volatile
     private var isRoomHydrated: Boolean = (dao == null)
     private val pendingColdStartSyncRequests = mutableListOf<Pair<String, Boolean>>()
@@ -588,8 +591,8 @@ class SplitMateViewModel(
             }
         }
         if (authGateway != null && cloudLedgerGateway != null) {
-            CloudGroupSyncRepository.cloudLedger =
-                com.splitmate.app.data.cloud.CloudLedgerBridge(cloudLedgerGateway)
+            val bridge = com.splitmate.app.data.cloud.CloudLedgerBridge(cloudLedgerGateway)
+            CloudGroupSyncRepository.cloudLedger = bridge
             viewModelScope.launch {
                 combine(
                     authGateway.session.map { it?.uid }.distinctUntilChanged(),
@@ -598,7 +601,25 @@ class SplitMateViewModel(
                             .map { Triple(it.groupId, it.name, it.currencyCode) }
                     }.distinctUntilChanged()
                 ) { u, g -> u to g }
-                    .collect { pushCloudLedgerGroups() }
+                    .collect { pushCloudLedgerGroupsNow() }
+            }
+            viewModelScope.launch {
+                var lastObservedUid: String? = null
+                authGateway.session.map { it?.uid }.distinctUntilChanged().collect { nextUid ->
+                    val signedInTransition = (lastObservedUid == null && nextUid != null)
+                    lastObservedUid = nextUid
+                    if (signedInTransition) {
+                        val d = dao
+                        if (d != null) {
+                            viewModelScope.launch(ioDispatcher) {
+                                pushCloudLedgerGroupsNow()
+                                if (resolveEffectiveUserPhone10(d).length == 10) {
+                                    syncAllGroupsWithCloud(context = appContext, silent = true)
+                                }
+                            }
+                        }
+                    }
+                }
             }
             viewModelScope.launch {
                 cloudLedgerGateway.remoteChanges.collect { gid ->
@@ -610,8 +631,12 @@ class SplitMateViewModel(
                 }
             }
             viewModelScope.launch {
-                cloudLedgerGateway.status.collect { s ->
-                    val nextLine = com.splitmate.app.ui.account.liveSyncLine(s)
+                combine(
+                    cloudLedgerGateway.status,
+                    bridge.pendingUploadCount
+                ) { s, notUploaded ->
+                    com.splitmate.app.ui.account.liveSyncLine(s, notUploaded)
+                }.collect { nextLine ->
                     _uiState.update { curr ->
                         if (curr.liveSyncLine == nextLine) curr else curr.copy(liveSyncLine = nextLine)
                     }
@@ -620,26 +645,42 @@ class SplitMateViewModel(
         }
     }
 
-    private fun pushCloudLedgerGroups() {
+    private suspend fun pushCloudLedgerGroupsNow() {
         val gateway = cloudLedgerGateway ?: return
-        viewModelScope.launch(ioDispatcher) {
+        kotlinx.coroutines.withContext(ioDispatcher) {
             val uid = authGateway?.session?.value?.uid
             val groups = _uiState.value.groups.filter { !it.isDemoSeed }
             if (uid == null) {
                 gateway.setGroups(null, emptyList())
             } else {
-                val refs = groups.map { grp ->
-                    val code6 = CloudGroupSyncRepository.loadLocalTombstones(appContext, grp.groupId).joinCode6
-                        .ifBlank { CloudGroupSyncRepository.deriveGroupJoinCode6(grp.groupId) }
-                    com.splitmate.app.data.cloud.CloudGroupRef(
-                        groupId = grp.groupId,
-                        joinCode6 = code6,
-                        name = grp.name,
-                        currencyCode = grp.currencyCode
-                    )
+                val refs = buildList {
+                    val seen = HashSet<String>()
+                    for (grp in groups) {
+                        seen.add(grp.groupId)
+                        val code6 = CloudGroupSyncRepository.loadLocalTombstones(appContext, grp.groupId).joinCode6
+                            .ifBlank { CloudGroupSyncRepository.deriveGroupJoinCode6(grp.groupId) }
+                        add(
+                            com.splitmate.app.data.cloud.CloudGroupRef(
+                                groupId = grp.groupId,
+                                joinCode6 = code6,
+                                name = grp.name,
+                                currencyCode = grp.currencyCode
+                            )
+                        )
+                    }
+                    for ((gid, leavingRef) in leavingCloudRefs) {
+                        if (seen.add(gid)) add(leavingRef)
+                    }
                 }
                 gateway.setGroups(uid, refs)
             }
+        }
+    }
+
+    private fun pushCloudLedgerGroups() {
+        if (cloudLedgerGateway == null) return
+        viewModelScope.launch(ioDispatcher) {
+            pushCloudLedgerGroupsNow()
         }
     }
 
@@ -2625,6 +2666,12 @@ class SplitMateViewModel(
                 val newlyDiscoveredCount = postGroups.count { !previousGroupIds.contains(it.groupId) }
                 val bannerMsg = when {
                     !silent -> "Cloud sync complete (${summary.restoredJoinedGroupsCount} active, ${summary.discoveredPendingInvitesCount} pending)"
+                    summary.cloudRestoredGroupsCount > 0 ->
+                        if (summary.cloudRestoredGroupsCount == 1) {
+                            "Restored 1 trip from your Google account"
+                        } else {
+                            "Restored ${summary.cloudRestoredGroupsCount} trips from your Google account"
+                        }
                     newlyDiscoveredCount > 0 -> "Discovered $newlyDiscoveredCount new group invite(s)"
                     else -> null
                 }
@@ -4103,6 +4150,17 @@ class SplitMateViewModel(
             deletedSettlementIds = deletedSettlementIds
         )
 
+        val leavingCode6 = com.splitmate.app.data.CloudGroupSyncRepository.loadLocalTombstones(appContext, groupId).joinCode6
+            .ifBlank { com.splitmate.app.data.CloudGroupSyncRepository.deriveGroupJoinCode6(groupId) }
+        if (group != null) {
+            leavingCloudRefs[groupId] = com.splitmate.app.data.cloud.CloudGroupRef(
+                groupId = group.groupId,
+                joinCode6 = leavingCode6,
+                name = group.name,
+                currencyCode = group.currencyCode
+            )
+        }
+
         val statusMsg = "You left \"$groupName\""
         _uiState.update { curr ->
             val remainingGroups = curr.groups.filterNot { it.groupId == groupId }
@@ -4122,20 +4180,26 @@ class SplitMateViewModel(
         }
 
         viewModelScope.launch(ioDispatcher) {
-            val d = dao
-            if (d != null) {
-                com.splitmate.app.data.CloudGroupSyncRepository.syncGroupWithCloud(
-                    context = context,
-                    dao = d,
-                    groupId = groupId,
-                    localUserPhone10 = effectivePhone10,
-                    localUserName = _uiState.value.currentUserName.ifBlank { "You" },
-                    additionalDeletedMemberIds = deletedMemberIds,
-                    additionalRemovedMemberPhones = removedPhones,
-                    additionalDeletedSettlementIds = deletedSettlementIds,
-                    forceIndexPush = true
-                )
-                d.deleteGroupCascade(groupId)
+            try {
+                val d = dao
+                if (d != null) {
+                    com.splitmate.app.data.CloudGroupSyncRepository.syncGroupWithCloud(
+                        context = context,
+                        dao = d,
+                        groupId = groupId,
+                        localUserPhone10 = effectivePhone10,
+                        localUserName = _uiState.value.currentUserName.ifBlank { "You" },
+                        additionalDeletedMemberIds = deletedMemberIds,
+                        additionalRemovedMemberPhones = removedPhones,
+                        additionalDeletedSettlementIds = deletedSettlementIds,
+                        forceIndexPush = true
+                    )
+                    d.deleteGroupCascade(groupId)
+                }
+                runCatching { cloudLedgerGateway?.leaveGroup(groupId) }
+            } finally {
+                leavingCloudRefs.remove(groupId)
+                pushCloudLedgerGroups()
             }
         }
 
