@@ -184,6 +184,19 @@ sealed interface MoneyExpenseItem {
     ) : MoneyExpenseItem
 }
 
+fun MoneyExpenseItem.pendingSyncCount(): Int {
+    fun ExpenseEntity.isPending(): Int = if (syncStatus.equals("PENDING", ignoreCase = true)) 1 else 0
+    return when (this) {
+        is MoneyExpenseItem.Stay -> expense.isPending()
+        is MoneyExpenseItem.Transit -> expenses.sumOf { it.isPending() }
+        is MoneyExpenseItem.Food -> expense.isPending()
+        is MoneyExpenseItem.Activity -> expense.isPending()
+        is MoneyExpenseItem.Sundries -> expense.isPending()
+        is MoneyExpenseItem.Batch -> expenses.sumOf { it.isPending() }
+        is MoneyExpenseItem.Ticket -> expense.isPending()
+    }
+}
+
 object ExpenseUiMappers {
 
     private val NIGHTS = Regex("""\b(\d{1,2})\s*nights?\b""", RegexOption.IGNORE_CASE)

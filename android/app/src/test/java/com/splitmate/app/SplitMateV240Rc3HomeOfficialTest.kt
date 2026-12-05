@@ -112,11 +112,11 @@ class SplitMateV240Rc3HomeOfficialTest {
     @Test
     fun `RC3H_04 Live Sync shows a loader only while a sync is in flight`() {
         val app = src("ui/SplitMateAppComposable.kt")
-        val row = app.substringAfter("if (uiState.isOfflineMode) {").substringBefore("text = if (uiState.isOfflineMode) \"Offline\" else \"Live Sync\"")
-        assertTrue(row.contains("} else if (uiState.isCloudSyncing) {"))
-        val loaderBranch = row.substringAfter("} else if (uiState.isCloudSyncing) {").substringBefore("} else {")
+        val row = app.substringAfter("when (syncSummary) {").substringBefore("text = syncSummary.heroLabel()")
+        assertTrue(row.contains("SyncStatusSummary.Syncing -> {"))
+        val loaderBranch = row.substringAfter("SyncStatusSummary.Syncing -> {").substringBefore("is SyncStatusSummary.Waiting -> {")
         assertTrue(loaderBranch.contains("ContainedLoadingIndicator("))
-        val idleBranch = row.substringAfter("} else if (uiState.isCloudSyncing) {").substringAfter("} else {")
+        val idleBranch = row.substringAfter("SyncStatusSummary.Synced -> {").substringBefore("\n                                }")
         assertFalse(idleBranch.contains("LoadingIndicator("), "idle state is a static icon")
         assertTrue(idleBranch.contains("Icons.Rounded.CloudDone"))
     }

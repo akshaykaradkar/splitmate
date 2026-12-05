@@ -8,6 +8,7 @@ package com.splitmate.app.ui.screens
 
 import com.splitmate.app.ui.components.SymbolIcon
 import com.splitmate.app.ui.components.expressivePressScale
+import com.splitmate.app.ui.components.pendingSyncCount
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -1619,13 +1620,19 @@ fun TripHomeScreen(
                                     val itemModifier = Modifier
                                         .fillMaxWidth()
                                         .animateItem(fadeInSpec = SplitMateMotion.fastEffects(), placementSpec = SplitMateMotion.defaultSpatial(), fadeOutSpec = SplitMateMotion.fastEffects())
-                                    MoneyCategoryExpenseItem(
-                                        item = item,
-                                        onOpenTrainPnrReviewClick = onOpenTrainPnrReviewClick,
-                                        onOpenFlightReviewClick = onOpenFlightReviewClick,
-                                        onDeleteExpense = { expenseId -> viewModel.rollbackExpense(expenseId) },
-                                        modifier = itemModifier
-                                    )
+                                    Column(modifier = itemModifier) {
+                                        MoneyCategoryExpenseItem(
+                                            item = item,
+                                            onOpenTrainPnrReviewClick = onOpenTrainPnrReviewClick,
+                                            onOpenFlightReviewClick = onOpenFlightReviewClick,
+                                            onDeleteExpense = { expenseId -> viewModel.rollbackExpense(expenseId) },
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                        com.splitmate.app.ui.account.PendingSyncCaption(
+                                            pendingCount = item.pendingSyncCount(),
+                                            isOffline = uiState.isOfflineMode
+                                        )
+                                    }
                                 }
                             }
                         }

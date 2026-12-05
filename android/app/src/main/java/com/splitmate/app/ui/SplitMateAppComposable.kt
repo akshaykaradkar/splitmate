@@ -2,6 +2,14 @@ package com.splitmate.app
 
 import com.splitmate.app.ui.components.SymbolIcon
 import com.splitmate.app.ui.components.sharedGroupElement
+import com.splitmate.app.ui.account.GoogleSyncSetupScreen
+import com.splitmate.app.ui.account.LiveSyncPromptBanner
+import com.splitmate.app.ui.account.SyncStatusSummary
+import com.splitmate.app.ui.account.heroLabel
+import com.splitmate.app.ui.account.pendingSyncCount
+import com.splitmate.app.ui.account.pillLabel
+import com.splitmate.app.ui.account.routeAfterOnboarding
+import com.splitmate.app.ui.account.syncStatusSummary
 import androidx.compose.material3.adaptive.navigationsuite.NavigationSuiteScaffoldLayout
 import androidx.compose.material3.adaptive.navigationsuite.NavigationSuiteType
 import androidx.compose.ui.semantics.Role
@@ -394,7 +402,9 @@ fun SplitMateApp(viewModel: SplitMateViewModel) {
                 popUpTo(0) { inclusive = true }
             }
         } else if (uiState.hasRegisteredProfile && currentRoute == "onboarding") {
-            navController.navigate("dashboard") {
+            navController.navigate(
+                routeAfterOnboarding(uiState.accountSignInAvailable, uiState.account)
+            ) {
                 popUpTo("onboarding") { inclusive = true }
             }
         }
@@ -408,10 +418,31 @@ fun SplitMateApp(viewModel: SplitMateViewModel) {
             SplitMateCloudOtpOnboardingScreen(
                 viewModel = viewModel,
                 onCompleteToDashboard = {
-                    navController.navigate("dashboard") {
-                        popUpTo("onboarding") { inclusive = true }
+                    val currentRoute = navController.currentBackStackEntry?.destination?.route
+                    if (currentRoute == "onboarding") {
+                        navController.navigate(
+                            routeAfterOnboarding(uiState.accountSignInAvailable, uiState.account)
+                        ) {
+                            popUpTo("onboarding") { inclusive = true }
+                        }
                     }
                 }
+            )
+        }
+
+        composable("google_setup") {
+            val goDashboard: () -> Unit = {
+                navController.navigate("dashboard") {
+                    popUpTo("google_setup") { inclusive = true }
+                }
+            }
+            GoogleSyncSetupScreen(
+                state = uiState.account,
+                liveSyncLine = uiState.liveSyncLine,
+                onSignIn = { viewModel.signInWithGoogle(context) },
+                onSignOut = { viewModel.signOutOfGoogle() },
+                onContinue = goDashboard,
+                onLater = goDashboard
             )
         }
 
@@ -3849,6 +3880,19 @@ fun LedgersDashboardScreen(
 
     val renderMasterGroupListPane: @Composable () -> Unit = {
     val homeScrollBehavior = TopAppBarDefaults.pinnedScrollBehavior(canScroll = { false })
+    val syncSummary = remember(
+        uiState.isOfflineMode,
+        uiState.isCloudSyncing,
+        uiState.groups,
+        uiState.expenses,
+        uiState.settlements
+    ) {
+        syncStatusSummary(
+            isOffline = uiState.isOfflineMode,
+            isSyncing = uiState.isCloudSyncing,
+            pendingCount = pendingSyncCount(uiState.groups, uiState.expenses, uiState.settlements)
+        )
+    }
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -3939,7 +3983,7 @@ fun LedgersDashboardScreen(
                                     containerColor = SplitMateTheme.SageSurface,
                                     indicatorColor = SplitMateTheme.SageText
                                 )
-                            } else if (onlineFriendsTotal > 0) {
+                            } else if (syncSummary is SyncStatusSummary.Synced && onlineFriendsTotal > 0) {
                                 Box(
                                     modifier = Modifier
                                         .size(8.dp)
@@ -3948,7 +3992,11 @@ fun LedgersDashboardScreen(
                                 )
                             } else {
                                 SymbolIcon(
-                                    imageVector = Icons.Rounded.CloudDone,
+                                    imageVector = when (syncSummary) {
+                                        is SyncStatusSummary.Offline -> Icons.Rounded.CloudOff
+                                        is SyncStatusSummary.Waiting -> Icons.Rounded.CloudUpload
+                                        else -> Icons.Rounded.CloudDone
+                                    },
                                     contentDescription = "Auto-Sync Status",
                                     tint = SplitMateTheme.Extended.sage.color,
                                     modifier = Modifier.size(15.dp)
@@ -3956,12 +4004,7 @@ fun LedgersDashboardScreen(
                             }
                             Spacer(modifier = Modifier.width(5.dp))
                             Text(
-                                text = when {
-                                    uiState.isCloudSyncing -> "Syncing"
-                                    onlineFriendsTotal > 0 -> "$onlineFriendsTotal online"
-                                    hasCloudPhone -> "Synced"
-                                    else -> "Works offline"
-                                },
+                                text = syncSummary.pillLabel(onlineFriendsTotal, hasCloudPhone),
                                 fontFamily = SplitMateTheme.FontRounded,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.ExtraBold,
@@ -4012,6 +4055,15 @@ fun LedgersDashboardScreen(
         contentPadding = PaddingValues(top = 6.dp, bottom = 160.dp),
         verticalArrangement = Arrangement.spacedBy(DesignSystemBindings.PixelSectionSpacing)
     ) {
+
+        if (uiState.accountSignInAvailable && uiState.account !is com.splitmate.app.ui.account.AccountUiState.SignedIn) {
+            item(key = "live_sync_signin_banner") {
+                LiveSyncPromptBanner(
+                    state = uiState.account,
+                    onSignIn = { viewModel.signInWithGoogle(context) }
+                )
+            }
+        }
 
         // 1.2. Option 1 User Phone + 4-Digit PIN Cloud Sync Banner
         val normalizedUserPhone10 = PhoneIdentityValidator.normalizeIndianPhone10(uiState.userPhone)
@@ -4272,37 +4324,54 @@ fun LedgersDashboardScreen(
                                 }
                             }
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                if (uiState.isOfflineMode) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(8.dp)
-                                            .clip(CircleShape)
-                                            .background(SplitMateTheme.BrandCoral)
-                                    )
-                                } else if (uiState.isCloudSyncing) {
-                                    // v2.4.0 rc3: the loader runs only while a cloud sync is in flight.
-                                    ContainedLoadingIndicator(
-                                        modifier = Modifier.size(18.dp),
-                                        containerColor = SplitMateTheme.SageSurface,
-                                        indicatorColor = SplitMateTheme.SageText
-                                    )
-                                } else {
-                                    SymbolIcon(
-                                        imageVector = Icons.Rounded.CloudDone,
-                                        contentDescription = null,
-                                        tint = SplitMateTheme.SageText,
-                                        modifier = Modifier.size(18.dp)
-                                    )
+                                when (syncSummary) {
+                                    is SyncStatusSummary.Offline -> {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(8.dp)
+                                                .clip(CircleShape)
+                                                .background(SplitMateTheme.BrandCoral)
+                                        )
+                                    }
+                                    SyncStatusSummary.Syncing -> {
+                                        // v2.4.0 rc3: the loader runs only while a cloud sync is in flight.
+                                        ContainedLoadingIndicator(
+                                            modifier = Modifier.size(18.dp),
+                                            containerColor = SplitMateTheme.SageSurface,
+                                            indicatorColor = SplitMateTheme.SageText
+                                        )
+                                    }
+                                    is SyncStatusSummary.Waiting -> {
+                                        SymbolIcon(
+                                            imageVector = Icons.Rounded.CloudUpload,
+                                            contentDescription = null,
+                                            tint = SplitMateTheme.TextSecondary,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                    SyncStatusSummary.Synced -> {
+                                        SymbolIcon(
+                                            imageVector = Icons.Rounded.CloudDone,
+                                            contentDescription = null,
+                                            tint = SplitMateTheme.SageText,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
                                 }
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text(
-                                    text = if (uiState.isOfflineMode) "Offline" else "Live Sync",
+                                    text = syncSummary.heroLabel(),
                                     fontFamily = SplitMateTheme.FontRounded,
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.Bold,
                                     // v2.4.0 rc9: coral stays on the status dot (a graphic); the label uses the
                                     // terracotta TEXT role (coral text on cream was 2.99:1).
-                                    color = if (uiState.isOfflineMode) SplitMateTheme.TerracottaText else SplitMateTheme.SageText
+                                    color = when (syncSummary) {
+                                        is SyncStatusSummary.Offline -> SplitMateTheme.TerracottaText
+                                        is SyncStatusSummary.Waiting -> SplitMateTheme.TextSecondary
+                                        SyncStatusSummary.Syncing,
+                                        SyncStatusSummary.Synced -> SplitMateTheme.SageText
+                                    }
                                 )
                             }
                         }

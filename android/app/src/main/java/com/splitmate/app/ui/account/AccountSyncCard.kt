@@ -114,6 +114,57 @@ private val GoogleGMarkVector: ImageVector by lazy {
     }.build()
 }
 
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+internal fun GoogleSignInButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    label: String = "Continue with Google"
+) {
+    val colorScheme = MaterialTheme.colorScheme
+    val haptic = LocalHapticFeedback.current
+    Button(
+        onClick = {
+            haptic.feel(Feel.Confirm)
+            onClick()
+        },
+        enabled = enabled,
+        shapes = ButtonDefaults.shapes(),
+        colors = ButtonDefaults.buttonColors(
+            containerColor = colorScheme.inverseSurface,
+            contentColor = colorScheme.inverseOnSurface
+        ),
+        contentPadding = ButtonDefaults.contentPaddingFor(ButtonDefaults.MediumContainerHeight),
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = 56.dp)
+            .semantics { contentDescription = label }
+    ) {
+        Surface(
+            shape = CircleShape,
+            color = GoogleBrandColors.Plate,
+            border = BorderStroke(0.5.dp, colorScheme.outlineVariant),
+            modifier = Modifier.size(28.dp)
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Image(
+                    imageVector = GoogleGMarkVector,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+        Spacer(modifier = Modifier.width(ButtonDefaults.IconSpacing))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = FontWeight.Bold,
+            color = colorScheme.inverseOnSurface
+        )
+    }
+}
+
 @OptIn(ExperimentalMaterial3ExpressiveApi::class, ExperimentalLayoutApi::class)
 @Composable
 fun AccountSyncCard(
@@ -408,44 +459,10 @@ fun AccountSyncCard(
                             } else {
                                 "Continue with Google"
                             }
-                            Button(
-                                onClick = {
-                                    haptic.feel(Feel.Confirm)
-                                    onSignIn()
-                                },
-                                shapes = ButtonDefaults.shapes(),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = colorScheme.inverseSurface,
-                                    contentColor = colorScheme.inverseOnSurface
-                                ),
-                                contentPadding = ButtonDefaults.contentPaddingFor(ButtonDefaults.MediumContainerHeight),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(min = 56.dp)
-                                    .semantics { contentDescription = buttonLabel }
-                            ) {
-                                Surface(
-                                    shape = CircleShape,
-                                    color = GoogleBrandColors.Plate,
-                                    border = BorderStroke(0.5.dp, colorScheme.outlineVariant),
-                                    modifier = Modifier.size(28.dp)
-                                ) {
-                                    Box(contentAlignment = Alignment.Center) {
-                                        Image(
-                                            imageVector = GoogleGMarkVector,
-                                            contentDescription = null,
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                    }
-                                }
-                                Spacer(modifier = Modifier.width(ButtonDefaults.IconSpacing))
-                                Text(
-                                    text = buttonLabel,
-                                    style = MaterialTheme.typography.labelLarge,
-                                    fontWeight = FontWeight.Bold,
-                                    color = colorScheme.inverseOnSurface
-                                )
-                            }
+                            GoogleSignInButton(
+                                onClick = onSignIn,
+                                label = buttonLabel
+                            )
                         }
                     }
 
