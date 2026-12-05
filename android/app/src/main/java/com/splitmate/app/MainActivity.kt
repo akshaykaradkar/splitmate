@@ -39,7 +39,8 @@ class MainActivity : ComponentActivity() {
                     return SplitMateViewModel(
                         dao = database.dao(),
                         appContext = applicationContext,
-                        authGateway = com.splitmate.app.data.cloud.FirebaseAuthGateway(applicationContext)
+                        authGateway = com.splitmate.app.data.cloud.FirebaseAuthGateway(applicationContext),
+                        cloudLedgerGateway = com.splitmate.app.data.cloud.FirestoreLedgerGateway(applicationContext)
                     ) as T
                 }
             }

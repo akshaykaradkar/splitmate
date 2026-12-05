@@ -84,7 +84,12 @@ class AccountSignInScreenshotTest {
                             AccountSyncCard(
                                 state = cardState,
                                 onSignIn = {},
-                                onSignOut = {}
+                                onSignOut = {},
+                                liveSyncLine = if (cardState is AccountUiState.SignedIn) {
+                                    "Live sync is on for 3 trips."
+                                } else {
+                                    null
+                                }
                             )
                         }
                     }

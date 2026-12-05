@@ -8,6 +8,7 @@ import {
 } from '@firebase/rules-unit-testing';
 import {
   Timestamp,
+  arrayUnion,
   collection,
   deleteDoc,
   doc,
@@ -434,5 +435,121 @@ describe('SplitMate Firestore rules', () => {
     await assertFails(getDoc(doc(charlieDb, 'invites/9876543210/groups', 'g1')));
     await assertSucceeds(getDoc(doc(bobDb, 'invites/9876543210/groups', 'g1')));
     await assertSucceeds(deleteDoc(doc(bobDb, 'invites/9876543210/groups', 'g1')));
+  });
+
+  it('Step 2 attach flow: arrayUnion join by non-member & existing member; missing update fails then create + joinCodes succeed; duplicate create fails', async () => {
+    await seedGroup({ gid: 'g_existing', memberUids: ['alice', 'bob'], organizerUids: ['alice'], joinCode6: 'AB34CD' });
+    const bobDb = authed('bob');
+    const charlieDb = authed('charlie');
+
+    await assertSucceeds(updateDoc(doc(charlieDb, 'groups', 'g_existing'), {
+      memberUids: arrayUnion('charlie'),
+      joinProof: 'AB34CD',
+      updatedAt: serverTimestamp()
+    }));
+    await assertSucceeds(updateDoc(doc(bobDb, 'groups', 'g_existing'), {
+      memberUids: arrayUnion('bob'),
+      joinProof: 'AB34CD',
+      updatedAt: serverTimestamp()
+    }));
+
+    // Missing group update fails, then creator sets group + joinCodes doc.
+    const missingRef = doc(bobDb, 'groups', 'g_new');
+    await assertFails(updateDoc(missingRef, {
+      memberUids: arrayUnion('bob'),
+      joinProof: 'XY78ZW',
+      updatedAt: serverTimestamp()
+    }));
+    await assertSucceeds(setDoc(missingRef, {
+      name: 'Spiti Valley',
+      currencyCode: 'INR',
+      createdByUid: 'bob',
+      joinCode6: 'XY78ZW',
+      memberUids: ['bob'],
+      organizerUids: ['bob'],
+      updatedAt: serverTimestamp()
+    }));
+    await assertSucceeds(setDoc(doc(bobDb, 'joinCodes', 'XY78ZW'), {
+      groupId: 'g_new',
+      createdAt: serverTimestamp()
+    }));
+
+    // Overwriting an existing group as non-member fails.
+    await assertFails(setDoc(doc(charlieDb, 'groups', 'g_new'), {
+      name: 'Hijack',
+      currencyCode: 'INR',
+      createdByUid: 'charlie',
+      joinCode6: 'XY78ZW',
+      memberUids: ['charlie'],
+      organizerUids: ['charlie'],
+      updatedAt: serverTimestamp()
+    }));
+  });
+
+  it('Step 2 record payloads: live/tombstone expenses & settlements, members, extras/meta succeed for member; lower version fails; non-member blocked', async () => {
+    await seedGroup({ gid: 'g_step2', memberUids: ['alice', 'bob'], organizerUids: ['alice'], joinCode6: 'CD56EF' });
+    const aliceDb = authed('alice');
+    const bobDb = authed('bob');
+    const charlieDb = authed('charlie');
+
+    // Member record
+    const memPayload = { j: '{"memberId":"m_bob","name":"Bob"}', name: 'Bob', deleted: false, updatedAt: serverTimestamp() };
+    await assertFails(setDoc(doc(charlieDb, 'groups/g_step2/members', 'm_bob'), memPayload));
+    await assertSucceeds(setDoc(doc(bobDb, 'groups/g_step2/members', 'm_bob'), memPayload));
+    await assertFails(getDoc(doc(charlieDb, 'groups/g_step2/members', 'm_bob')));
+
+    // Live expense + monotonic version + tombstone
+    const expRef = doc(bobDb, 'groups/g_step2/expenses', 'exp_step2');
+    const liveExp = {
+      j: '{"e":{"expenseId":"exp_step2"},"s":[]}',
+      title: 'Tea',
+      payerId: 'm_bob',
+      totalAmountCents: 2000,
+      version: 2,
+      deleted: false,
+      splits: [{ memberId: 'm_bob', finalOwedCents: 1000 }],
+      updatedAt: serverTimestamp()
+    };
+    await assertFails(setDoc(doc(charlieDb, 'groups/g_step2/expenses', 'exp_step2'), liveExp));
+    await assertSucceeds(setDoc(expRef, liveExp));
+    await assertFails(setDoc(expRef, { ...liveExp, version: 1 }));
+    await assertSucceeds(setDoc(expRef, {
+      deleted: true,
+      deletedAtMs: 5000,
+      totalAmountCents: 0,
+      version: 999999,
+      payerId: '',
+      splits: [],
+      j: '',
+      updatedAt: serverTimestamp()
+    }));
+    await assertFails(getDoc(doc(charlieDb, 'groups/g_step2/expenses', 'exp_step2')));
+
+    // Live settlement + tombstone (amountCents: 1)
+    const settleRef = doc(aliceDb, 'groups/g_step2/settlements', 'settle_step2');
+    const liveSettle = {
+      j: '{"settlementId":"settle_step2"}',
+      amountCents: 4500,
+      deleted: false,
+      fromMemberId: 'm_bob',
+      toMemberId: 'm_alice',
+      updatedAt: serverTimestamp()
+    };
+    await assertFails(setDoc(doc(charlieDb, 'groups/g_step2/settlements', 'settle_step2'), liveSettle));
+    await assertSucceeds(setDoc(settleRef, liveSettle));
+    await assertSucceeds(setDoc(settleRef, {
+      deleted: true,
+      deletedAtMs: 6000,
+      amountCents: 1,
+      j: '',
+      updatedAt: serverTimestamp()
+    }));
+    await assertFails(getDoc(doc(charlieDb, 'groups/g_step2/settlements', 'settle_step2')));
+
+    // extras/meta
+    const metaPayload = { j: '{"group":{"groupId":"g_step2"}}', updatedAt: serverTimestamp() };
+    await assertFails(setDoc(doc(charlieDb, 'groups/g_step2/extras', 'meta'), metaPayload));
+    await assertSucceeds(setDoc(doc(bobDb, 'groups/g_step2/extras', 'meta'), metaPayload));
+    await assertFails(getDoc(doc(charlieDb, 'groups/g_step2/extras', 'meta')));
   });
 });

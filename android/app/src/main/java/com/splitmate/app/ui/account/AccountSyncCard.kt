@@ -120,6 +120,7 @@ fun AccountSyncCard(
     state: AccountUiState,
     onSignIn: () -> Unit,
     onSignOut: () -> Unit,
+    liveSyncLine: String? = null,
     modifier: Modifier = Modifier
 ) {
     val colorScheme = MaterialTheme.colorScheme
@@ -497,9 +498,12 @@ fun AccountSyncCard(
                             verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
                             Text(
-                                text = "You're ready for instant sync. It switches on in an upcoming update.",
+                                text = liveSyncLine ?: "You're ready for instant sync. It switches on in an upcoming update.",
                                 style = MaterialTheme.typography.bodyMedium,
-                                color = colorScheme.onSurfaceVariant
+                                color = colorScheme.onSurfaceVariant,
+                                modifier = Modifier.semantics {
+                                    liveRegion = LiveRegionMode.Polite
+                                }
                             )
 
                             Row(

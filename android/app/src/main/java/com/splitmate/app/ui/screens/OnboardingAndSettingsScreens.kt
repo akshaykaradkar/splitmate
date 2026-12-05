@@ -547,7 +547,8 @@ fun UserSettingsScreen(
     accountState: com.splitmate.app.ui.account.AccountUiState = com.splitmate.app.ui.account.AccountUiState.SignedOut,
     accountSignInAvailable: Boolean = false,
     onGoogleSignIn: () -> Unit = {},
-    onGoogleSignOut: () -> Unit = {}
+    onGoogleSignOut: () -> Unit = {},
+    liveSyncLine: String? = null
 ) {
     val context = LocalContext.current
     val moneySnackbar = LocalMoneySnackbar.current
@@ -1104,7 +1105,8 @@ fun UserSettingsScreen(
                         com.splitmate.app.ui.account.AccountSyncCard(
                             state = accountState,
                             onSignIn = onGoogleSignIn,
-                            onSignOut = onGoogleSignOut
+                            onSignOut = onGoogleSignOut,
+                            liveSyncLine = liveSyncLine
                         )
                     }
                 }

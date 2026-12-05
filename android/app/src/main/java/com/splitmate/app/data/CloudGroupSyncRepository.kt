@@ -150,6 +150,12 @@ object CloudGroupSyncRepository {
     private val syncMutex = Mutex()
 
     @Volatile
+    var cloudLedger: com.splitmate.app.data.cloud.CloudLedgerBridge? = null
+
+    @Volatile
+    internal var ntfyDisabledForTests: Boolean = false
+
+    @Volatile
     private var appContext: Context? = null
 
     private val inMemoryTombstoneStore = ConcurrentHashMap<String, LocalTombstoneStore>()
@@ -183,6 +189,7 @@ object CloudGroupSyncRepository {
     }
 
     fun resetInMemoryStateForTests() {
+        cloudLedger = null
         inMemoryTombstoneStore.clear()
         lastPushedGroupHashByGroup.clear()
         lastPushedIndexStatusByGroupPhone.clear()
@@ -1302,6 +1309,7 @@ object CloudGroupSyncRepository {
     }
 
     private suspend fun executeNtfyGetWithBackoff(urlStr: String): List<String>? = withContext(Dispatchers.IO) {
+        if (ntfyDisabledForTests) return@withContext null
         val backoffDelaysMs = longArrayOf(800L, 2000L, 4000L)
         for (attempt in 0 until 4) {
             var retryDelayMs = if (attempt < backoffDelaysMs.size) backoffDelaysMs[attempt] else 4000L
@@ -1335,6 +1343,7 @@ object CloudGroupSyncRepository {
     }
 
     private suspend fun executeNtfyPostWithBackoff(topic: String, wirePayload: String): Boolean = withContext(Dispatchers.IO) {
+        if (ntfyDisabledForTests) return@withContext false
         val urlStr = "https://ntfy.sh/$topic"
         val payloadBytes = wirePayload.toByteArray(Charsets.UTF_8)
         val backoffDelaysMs = longArrayOf(800L, 2000L, 4200L)
@@ -2479,12 +2488,35 @@ object CloudGroupSyncRepository {
         // v2.4.0 P1: versions this phone already knows, used while folding the recent cloud snapshots
         // (an older app's stale copy among them loses to a newer version instead of winning by time).
         val preMergeHistory = ExpenseVersionSync.loadHistory(dao, groupId)
-        val (remoteDoc, remoteFetchSucceeded) = fetchRemoteGroupLedgerOutcome(
+        val (ntfyRemoteDoc, ntfyFetchSucceeded) = fetchRemoteGroupLedgerOutcome(
             topic = topic,
             localUserPhone10 = normLocalPhone,
             localUserAvatarSeed = localAvatarSeed,
             versionHistory = preMergeHistory
         )
+        // Sync step 2: the Firestore copy (null unless signed in, attached and confirmed by the server).
+        val cloudBridge = cloudLedger
+        val cloudBase = runCatching { cloudBridge?.snapshot(groupId) }.getOrNull()
+        val cloudBaseDoc = cloudBase?.doc
+        val remoteDoc = when {
+            ntfyRemoteDoc == null -> cloudBaseDoc
+            cloudBaseDoc == null -> ntfyRemoteDoc
+            else -> {
+                val (older, newer) = if (ntfyRemoteDoc.updatedAtEpochMs <= cloudBaseDoc.updatedAtEpochMs) {
+                    ntfyRemoteDoc to cloudBaseDoc
+                } else {
+                    cloudBaseDoc to ntfyRemoteDoc
+                }
+                mergeGroupLedgerDocuments(
+                    localDoc = older,
+                    remoteDoc = newer,
+                    localUserPhone10 = normLocalPhone,
+                    localUserAvatarSeed = localAvatarSeed,
+                    versionHistory = preMergeHistory
+                )
+            }
+        }
+        val remoteFetchSucceeded = ntfyFetchSucceeded || cloudBaseDoc != null
         var mergeHistory: com.splitmate.app.ExpenseVersioning.History? = preMergeHistory
 
         val localGroup = dao.getGroupById(groupId)
@@ -2790,14 +2822,14 @@ object CloudGroupSyncRepository {
             memberPresenceByPhone = updatedPresence
         )
 
-        // F2: Structural SHA-256 hash deduplication — never overwrite cloud when a passive GET failed (!remoteFetchSucceeded)
+        // F2: Structural SHA-256 hash deduplication — never overwrite cloud when a passive GET failed (!ntfyFetchSucceeded)
         val newStructuralHash = computeStructuralLedgerHash(mergedDocUpdated)
-        val remoteStructuralHash = remoteDoc?.let { computeStructuralLedgerHash(it) }.orEmpty()
+        val remoteStructuralHash = ntfyRemoteDoc?.let { computeStructuralLedgerHash(it) }.orEmpty()
         val lastLocalPushedHash = getLastPushedGroupHash(ctx, groupId)
         val shouldPushLedger = when {
             forceIndexPush -> true
-            !remoteFetchSucceeded && !hasExplicitMutation -> false
-            remoteDoc == null -> hasExplicitMutation || remoteFetchSucceeded
+            !ntfyFetchSucceeded && !hasExplicitMutation -> false
+            ntfyRemoteDoc == null -> hasExplicitMutation || ntfyFetchSucceeded
             newStructuralHash != remoteStructuralHash -> true
             hasExplicitMutation && newStructuralHash != lastLocalPushedHash -> true
             else -> false
@@ -2814,11 +2846,18 @@ object CloudGroupSyncRepository {
                 // Network push failed (device offline or rate-limited); keep pending flag true so it auto-flushes when internet returns
                 setGroupPendingCloudPush(ctx, groupId, true)
             }
-        } else if (remoteDoc != null && newStructuralHash == remoteStructuralHash) {
+        } else if (ntfyRemoteDoc != null && newStructuralHash == remoteStructuralHash) {
             setLastPushedGroupHash(ctx, groupId, newStructuralHash)
             setGroupPendingCloudPush(ctx, groupId, false)
             cloudSyncedConfirmed = true
         }
+        // Sync step 2: upload only the records that differ from the Firestore copy read above.
+        val cloudPushOk = if (cloudBridge != null) {
+            runCatching { cloudBridge.push(groupId, cloudBase, mergedDocUpdated) }.getOrNull()
+        } else {
+            null
+        }
+        if (cloudPushOk == true) cloudSyncedConfirmed = true
         if (skippedExpenseIds.isNotEmpty() || skippedSettlementIds.isNotEmpty()) {
             // v2.3.6 P0: an edit made during this sync was kept locally; make sure the next sync pushes it.
             setGroupPendingCloudPush(ctx, groupId, true)

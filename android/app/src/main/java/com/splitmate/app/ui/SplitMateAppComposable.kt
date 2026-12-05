@@ -471,7 +471,8 @@ fun SplitMateApp(viewModel: SplitMateViewModel) {
                 accountState = uiState.account,
                 accountSignInAvailable = uiState.accountSignInAvailable,
                 onGoogleSignIn = { viewModel.signInWithGoogle(context) },
-                onGoogleSignOut = { viewModel.signOutOfGoogle() }
+                onGoogleSignOut = { viewModel.signOutOfGoogle() },
+                liveSyncLine = uiState.liveSyncLine
             )
         }
     }

@@ -12,10 +12,14 @@ import com.splitmate.app.data.SettlementEntity
 import com.splitmate.app.data.SplitMateDao
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -111,7 +115,8 @@ data class SplitMateUiState(
     val memberPresenceByPhone: Map<String, Long> = emptyMap(),
     val prefillExpenseTitle: String? = null,
     val account: com.splitmate.app.ui.account.AccountUiState = com.splitmate.app.ui.account.AccountUiState.SignedOut,
-    val accountSignInAvailable: Boolean = false
+    val accountSignInAvailable: Boolean = false,
+    val liveSyncLine: String? = null
 ) {
     val activeExpressiveTheme: SplitMateThemeMode
         get() = activeThemeMode
@@ -355,8 +360,11 @@ class SplitMateViewModel(
     private val dao: SplitMateDao? = null,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val appContext: android.content.Context? = null,
-    private val authGateway: com.splitmate.app.data.cloud.AuthGateway? = null
+    private val authGateway: com.splitmate.app.data.cloud.AuthGateway? = null,
+    private val cloudLedgerGateway: com.splitmate.app.data.cloud.CloudLedgerGateway? = null
 ) : ViewModel() {
+
+    private val cloudSyncJobs = mutableMapOf<String, Job>()
 
     private val _uiState = MutableStateFlow(
         if (dao == null) createInitialSeededState() else createCleanProductionInitialState()
@@ -577,6 +585,60 @@ class SplitMateViewModel(
                         else curr.copy(account = nextAccount, accountSignInAvailable = true)
                     }
                 }
+            }
+        }
+        if (authGateway != null && cloudLedgerGateway != null) {
+            CloudGroupSyncRepository.cloudLedger =
+                com.splitmate.app.data.cloud.CloudLedgerBridge(cloudLedgerGateway)
+            viewModelScope.launch {
+                combine(
+                    authGateway.session.map { it?.uid }.distinctUntilChanged(),
+                    _uiState.map { st ->
+                        st.groups.filter { !it.isDemoSeed }
+                            .map { Triple(it.groupId, it.name, it.currencyCode) }
+                    }.distinctUntilChanged()
+                ) { u, g -> u to g }
+                    .collect { pushCloudLedgerGroups() }
+            }
+            viewModelScope.launch {
+                cloudLedgerGateway.remoteChanges.collect { gid ->
+                    cloudSyncJobs[gid]?.cancel()
+                    cloudSyncJobs[gid] = viewModelScope.launch {
+                        delay(400L)
+                        syncActiveGroupNow(context = appContext, groupId = gid, silent = true)
+                    }
+                }
+            }
+            viewModelScope.launch {
+                cloudLedgerGateway.status.collect { s ->
+                    val nextLine = com.splitmate.app.ui.account.liveSyncLine(s)
+                    _uiState.update { curr ->
+                        if (curr.liveSyncLine == nextLine) curr else curr.copy(liveSyncLine = nextLine)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun pushCloudLedgerGroups() {
+        val gateway = cloudLedgerGateway ?: return
+        viewModelScope.launch(ioDispatcher) {
+            val uid = authGateway?.session?.value?.uid
+            val groups = _uiState.value.groups.filter { !it.isDemoSeed }
+            if (uid == null) {
+                gateway.setGroups(null, emptyList())
+            } else {
+                val refs = groups.map { grp ->
+                    val code6 = CloudGroupSyncRepository.loadLocalTombstones(appContext, grp.groupId).joinCode6
+                        .ifBlank { CloudGroupSyncRepository.deriveGroupJoinCode6(grp.groupId) }
+                    com.splitmate.app.data.cloud.CloudGroupRef(
+                        groupId = grp.groupId,
+                        joinCode6 = code6,
+                        name = grp.name,
+                        currencyCode = grp.currencyCode
+                    )
+                }
+                gateway.setGroups(uid, refs)
             }
         }
     }
@@ -2580,6 +2642,7 @@ class SplitMateViewModel(
     }
 
     fun performSilentAutoCloudSync(context: android.content.Context? = null) {
+        pushCloudLedgerGroups()
         syncAllGroupsWithCloud(context = context, silent = true)
     }
 
