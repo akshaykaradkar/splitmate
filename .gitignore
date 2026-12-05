@@ -22,3 +22,7 @@ backups/ntfy_backup_*/
 # Firebase rules tests & emulator logs
 firebase/node_modules/
 firebase/*.log
+
+# Firebase client config (kept out of git; place it at android/app/ by hand)
+android/app/google-services.json
+
