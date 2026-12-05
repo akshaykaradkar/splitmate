@@ -38,7 +38,8 @@ class MainActivity : ComponentActivity() {
                 override fun <T : ViewModel> create(modelClass: Class<T>): T {
                     return SplitMateViewModel(
                         dao = database.dao(),
-                        appContext = applicationContext
+                        appContext = applicationContext,
+                        authGateway = com.splitmate.app.data.cloud.FirebaseAuthGateway(applicationContext)
                     ) as T
                 }
             }

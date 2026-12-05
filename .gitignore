@@ -18,3 +18,7 @@ material-genux-kit-0.5.4/dist/
 
 # Local server backups (contain personal trip data)
 backups/ntfy_backup_*/
+
+# Firebase rules tests & emulator logs
+firebase/node_modules/
+firebase/*.log

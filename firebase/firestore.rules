@@ -1,0 +1,131 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function uid() { return request.auth.uid; }
+    function groupData(gid) { return get(/databases/$(database)/documents/groups/$(gid)).data; }
+    function isMember(gid) { return signedIn() && uid() in groupData(gid).memberUids; }
+    function isOrganizer(gid) { return signedIn() && uid() in groupData(gid).organizerUids; }
+    function stampedNow() { return request.resource.data.updatedAt == request.time; }
+    function isCode(c) { return c is string && c.matches('^[2-9A-HJ-NP-Z]{6}$'); }
+    function isPhone(p) { return p.matches('^[0-9]{10}$'); }
+    function claimPath(phone) { return /databases/$(database)/documents/phoneClaims/$(phone); }
+    function ownsPhone(phone) { return signedIn() && exists(claimPath(phone)) && get(claimPath(phone)).data.uid == uid(); }
+
+    match /users/{userId} {
+      allow read, delete: if signedIn() && uid() == userId;
+      allow create, update: if signedIn() && uid() == userId && stampedNow();
+    }
+
+    match /phoneClaims/{phone} {
+      allow get: if signedIn() && (resource == null || resource.data.uid == uid());
+      allow list: if false;
+      allow create: if signedIn() && isPhone(phone)
+        && request.resource.data.keys().hasOnly(['uid', 'claimedAt'])
+        && request.resource.data.uid == uid()
+        && request.resource.data.claimedAt == request.time;
+      allow update: if false;
+      allow delete: if signedIn() && resource.data.uid == uid();
+    }
+
+    match /joinCodes/{code} {
+      allow get: if signedIn();
+      allow list: if false;
+      allow create: if signedIn() && isCode(code)
+        && request.resource.data.keys().hasOnly(['groupId', 'createdAt'])
+        && isMember(request.resource.data.groupId)
+        && groupData(request.resource.data.groupId).joinCode6 == code;
+      allow update: if false;
+      allow delete: if signedIn() && isOrganizer(resource.data.groupId);
+    }
+
+    match /groups/{gid} {
+      function changed() { return request.resource.data.diff(resource.data).affectedKeys(); }
+      function organizerUpdate() {
+        return uid() in resource.data.organizerUids
+          && request.resource.data.createdByUid == resource.data.createdByUid
+          && request.resource.data.organizerUids.size() > 0
+          && request.resource.data.memberUids.hasAll(request.resource.data.organizerUids);
+      }
+      function memberUpdate() {
+        return uid() in resource.data.memberUids
+          && !changed().hasAny(['memberUids', 'organizerUids', 'createdByUid', 'joinCode6']);
+      }
+      function selfJoin() {
+        return !(uid() in resource.data.memberUids)
+          && changed().hasOnly(['memberUids', 'joinProof', 'updatedAt'])
+          && request.resource.data.joinProof == resource.data.joinCode6
+          && request.resource.data.memberUids.hasAll(resource.data.memberUids)
+          && request.resource.data.memberUids.size() == resource.data.memberUids.size() + 1
+          && uid() in request.resource.data.memberUids;
+      }
+      function selfLeave() {
+        return uid() in resource.data.memberUids
+          && changed().hasOnly(['memberUids', 'organizerUids', 'updatedAt'])
+          && resource.data.memberUids.hasAll(request.resource.data.memberUids)
+          && request.resource.data.memberUids.size() == resource.data.memberUids.size() - 1
+          && !(uid() in request.resource.data.memberUids)
+          && resource.data.organizerUids.hasAll(request.resource.data.organizerUids)
+          && !(uid() in request.resource.data.organizerUids)
+          && request.resource.data.organizerUids.size() ==
+               resource.data.organizerUids.size() - (uid() in resource.data.organizerUids ? 1 : 0)
+          && request.resource.data.organizerUids.size() > 0;
+      }
+
+      allow read: if signedIn() && uid() in resource.data.memberUids;
+      allow create: if signedIn() && stampedNow()
+        && request.resource.data.createdByUid == uid()
+        && request.resource.data.memberUids == [uid()]
+        && request.resource.data.organizerUids == [uid()]
+        && isCode(request.resource.data.joinCode6);
+      allow update: if signedIn() && stampedNow()
+        && (organizerUpdate() || memberUpdate() || selfJoin() || selfLeave());
+      allow delete: if false;
+
+      match /members/{memberId} {
+        allow read: if isMember(gid);
+        allow create, update: if isMember(gid) && stampedNow();
+        allow delete: if isOrganizer(gid);
+      }
+
+      match /expenses/{expenseId} {
+        function validExpense() {
+          return request.resource.data.totalAmountCents is int
+            && request.resource.data.totalAmountCents >= 0
+            && request.resource.data.version is int
+            && request.resource.data.deleted is bool
+            && request.resource.data.payerId is string
+            && request.resource.data.splits is list;
+        }
+        allow read: if isMember(gid);
+        allow create: if isMember(gid) && stampedNow() && validExpense();
+        allow update: if isMember(gid) && stampedNow() && validExpense()
+          && request.resource.data.version >= resource.data.version;
+        allow delete: if false;
+      }
+
+      match /settlements/{settlementId} {
+        function validSettlement() {
+          return request.resource.data.amountCents is int
+            && request.resource.data.amountCents > 0
+            && request.resource.data.deleted is bool;
+        }
+        allow read: if isMember(gid);
+        allow create, update: if isMember(gid) && stampedNow() && validSettlement();
+        allow delete: if false;
+      }
+
+      match /extras/{docId} {
+        allow read, delete: if isMember(gid);
+        allow create, update: if isMember(gid) && stampedNow();
+      }
+    }
+
+    match /invites/{phone}/groups/{gid} {
+      allow read: if ownsPhone(phone);
+      allow create, update: if isMember(gid) && isPhone(phone)
+        && request.resource.data.joinCode6 == groupData(gid).joinCode6;
+      allow delete: if isMember(gid) || ownsPhone(phone);
+    }
+  }
+}

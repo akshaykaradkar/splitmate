@@ -543,7 +543,11 @@ fun UserSettingsScreen(
     onThemeToggle: (isDark: Boolean) -> Unit = {},
     onSelectThemeMode: (SplitMateThemeMode) -> Unit = {},
     onExportLedgerText: () -> String = { "" },
-    onClearVaultClick: () -> Unit = {}
+    onClearVaultClick: () -> Unit = {},
+    accountState: com.splitmate.app.ui.account.AccountUiState = com.splitmate.app.ui.account.AccountUiState.SignedOut,
+    accountSignInAvailable: Boolean = false,
+    onGoogleSignIn: () -> Unit = {},
+    onGoogleSignOut: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val moneySnackbar = LocalMoneySnackbar.current
@@ -1081,6 +1085,27 @@ fun UserSettingsScreen(
                                 )
                             }
                         }
+                    }
+                }
+            }
+
+            // Section 1b: Google Account & Sync
+            if (accountSignInAvailable) {
+                item {
+                    Column {
+                        Text(
+                            text = "Account & sync",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontFamily = SplitMateDisplayFontFamily,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = textPrimary,
+                            modifier = Modifier.padding(start = 4.dp, bottom = 8.dp)
+                        )
+                        com.splitmate.app.ui.account.AccountSyncCard(
+                            state = accountState,
+                            onSignIn = onGoogleSignIn,
+                            onSignOut = onGoogleSignOut
+                        )
                     }
                 }
             }

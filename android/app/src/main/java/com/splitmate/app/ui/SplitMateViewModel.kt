@@ -109,7 +109,9 @@ data class SplitMateUiState(
     val cloudRestoreSummary: com.splitmate.app.data.CloudRestoreSummary? = null,
     val discoveredCloudProfile: com.splitmate.app.data.CloudUserProfileRecord? = null,
     val memberPresenceByPhone: Map<String, Long> = emptyMap(),
-    val prefillExpenseTitle: String? = null
+    val prefillExpenseTitle: String? = null,
+    val account: com.splitmate.app.ui.account.AccountUiState = com.splitmate.app.ui.account.AccountUiState.SignedOut,
+    val accountSignInAvailable: Boolean = false
 ) {
     val activeExpressiveTheme: SplitMateThemeMode
         get() = activeThemeMode
@@ -352,7 +354,8 @@ data class SettlementTransferUiModel(
 class SplitMateViewModel(
     private val dao: SplitMateDao? = null,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-    private val appContext: android.content.Context? = null
+    private val appContext: android.content.Context? = null,
+    private val authGateway: com.splitmate.app.data.cloud.AuthGateway? = null
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(
@@ -542,6 +545,84 @@ class SplitMateViewModel(
         // v2.3.5 (#5): a category created / deleted for the trip is pushed with the ledger.
         com.splitmate.app.ui.category.CustomExpenseCategoryStore.onGroupCategoriesChanged = { gid ->
             runCatching { syncActiveGroupNow(groupId = gid) }
+        }
+        if (authGateway != null) {
+            val initialSession = authGateway.session.value
+            _uiState.update { curr ->
+                curr.copy(
+                    accountSignInAvailable = true,
+                    account = if (initialSession != null) {
+                        com.splitmate.app.ui.account.AccountUiState.SignedIn(
+                            displayName = initialSession.displayName,
+                            email = initialSession.email
+                        )
+                    } else {
+                        curr.account
+                    }
+                )
+            }
+            viewModelScope.launch {
+                authGateway.session.collect { session ->
+                    _uiState.update { curr ->
+                        val nextAccount = when {
+                            session != null -> com.splitmate.app.ui.account.AccountUiState.SignedIn(
+                                displayName = session.displayName,
+                                email = session.email
+                            )
+                            curr.account is com.splitmate.app.ui.account.AccountUiState.SigningIn ||
+                                curr.account is com.splitmate.app.ui.account.AccountUiState.Error -> curr.account
+                            else -> com.splitmate.app.ui.account.AccountUiState.SignedOut
+                        }
+                        if (curr.account == nextAccount && curr.accountSignInAvailable) curr
+                        else curr.copy(account = nextAccount, accountSignInAvailable = true)
+                    }
+                }
+            }
+        }
+    }
+
+    fun signInWithGoogle(activityContext: android.content.Context) {
+        val gateway = authGateway ?: return
+        if (_uiState.value.account is com.splitmate.app.ui.account.AccountUiState.SigningIn) return
+        _uiState.update { it.copy(account = com.splitmate.app.ui.account.AccountUiState.SigningIn) }
+        viewModelScope.launch {
+            val result = try {
+                gateway.signInWithGoogle(activityContext)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (t: Throwable) {
+                com.splitmate.app.data.cloud.SignInResult.Failed(t.javaClass.simpleName)
+            }
+            val next = when (result) {
+                is com.splitmate.app.data.cloud.SignInResult.Success ->
+                    com.splitmate.app.ui.account.AccountUiState.SignedIn(
+                        displayName = result.session.displayName,
+                        email = result.session.email
+                    )
+                com.splitmate.app.data.cloud.SignInResult.Cancelled ->
+                    com.splitmate.app.ui.account.AccountUiState.SignedOut
+                com.splitmate.app.data.cloud.SignInResult.NoGoogleAccount ->
+                    com.splitmate.app.ui.account.AccountUiState.Error(
+                        "No Google account on this phone. Add one in Android Settings, then try again."
+                    )
+                com.splitmate.app.data.cloud.SignInResult.Network ->
+                    com.splitmate.app.ui.account.AccountUiState.Error(
+                        "No internet. Sign-in needs a connection once. Everything else works offline."
+                    )
+                is com.splitmate.app.data.cloud.SignInResult.Failed ->
+                    com.splitmate.app.ui.account.AccountUiState.Error(
+                        "Couldn't sign in. Try again."
+                    )
+            }
+            _uiState.update { it.copy(account = next) }
+        }
+    }
+
+    fun signOutOfGoogle() {
+        val gateway = authGateway ?: return
+        viewModelScope.launch {
+            runCatching { gateway.signOut() }
+            _uiState.update { it.copy(account = com.splitmate.app.ui.account.AccountUiState.SignedOut) }
         }
     }
 

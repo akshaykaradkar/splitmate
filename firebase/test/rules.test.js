@@ -1,0 +1,438 @@
+import { after, before, beforeEach, describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import {
+  initializeTestEnvironment,
+  assertFails,
+  assertSucceeds
+} from '@firebase/rules-unit-testing';
+import {
+  Timestamp,
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where
+} from 'firebase/firestore';
+
+let testEnv;
+
+before(async () => {
+  testEnv = await initializeTestEnvironment({
+    projectId: 'demo-splitmate',
+    firestore: {
+      rules: fs.readFileSync('firestore.rules', 'utf8'),
+      host: '127.0.0.1',
+      port: 8085
+    }
+  });
+});
+
+beforeEach(async () => {
+  await testEnv.clearFirestore();
+});
+
+after(async () => {
+  if (testEnv) await testEnv.cleanup();
+});
+
+function authed(uid) {
+  return testEnv.authenticatedContext(uid).firestore();
+}
+
+function unauthed() {
+  return testEnv.unauthenticatedContext().firestore();
+}
+
+async function seedGroup({
+  gid = 'g1',
+  memberUids = ['alice', 'bob'],
+  organizerUids = ['alice'],
+  createdByUid = 'alice',
+  joinCode6 = 'AB34CD',
+  name = 'Goa Trip'
+} = {}) {
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await setDoc(doc(db, 'groups', gid), {
+      name,
+      currencyCode: 'INR',
+      createdByUid,
+      memberUids,
+      organizerUids,
+      joinCode6,
+      updatedAt: Timestamp.fromMillis(1000)
+    });
+  });
+}
+
+describe('SplitMate Firestore rules', () => {
+  it('Signed-out user cannot read or write users, groups, expenses, joinCodes, or invites', async () => {
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      const db = ctx.firestore();
+      await setDoc(doc(db, 'users', 'alice'), { displayName: 'Alice', updatedAt: Timestamp.fromMillis(1000) });
+      await setDoc(doc(db, 'groups', 'g1'), {
+        name: 'Goa',
+        createdByUid: 'alice',
+        memberUids: ['alice'],
+        organizerUids: ['alice'],
+        joinCode6: 'AB34CD',
+        updatedAt: Timestamp.fromMillis(1000)
+      });
+      await setDoc(doc(db, 'groups/g1/expenses', 'e1'), {
+        payerId: 'alice',
+        totalAmountCents: 10000,
+        version: 1,
+        deleted: false,
+        splits: [],
+        updatedAt: Timestamp.fromMillis(1000)
+      });
+      await setDoc(doc(db, 'joinCodes', 'AB34CD'), { groupId: 'g1', createdAt: Timestamp.fromMillis(1000) });
+      await setDoc(doc(db, 'invites/9876543210/groups', 'g1'), { groupName: 'Goa', joinCode6: 'AB34CD' });
+    });
+
+    const db = unauthed();
+    await assertFails(getDoc(doc(db, 'users', 'alice')));
+    await assertFails(setDoc(doc(db, 'users', 'alice'), { displayName: 'Mallory', updatedAt: serverTimestamp() }));
+    await assertFails(getDoc(doc(db, 'groups', 'g1')));
+    await assertFails(setDoc(doc(db, 'groups', 'g2'), {
+      name: 'Trip',
+      createdByUid: 'mallory',
+      memberUids: ['mallory'],
+      organizerUids: ['mallory'],
+      joinCode6: 'XY34ZW',
+      updatedAt: serverTimestamp()
+    }));
+    await assertFails(getDoc(doc(db, 'groups/g1/expenses', 'e1')));
+    await assertFails(setDoc(doc(db, 'groups/g1/expenses', 'e2'), {
+      payerId: 'alice',
+      totalAmountCents: 500,
+      version: 1,
+      deleted: false,
+      splits: [],
+      updatedAt: serverTimestamp()
+    }));
+    await assertFails(getDoc(doc(db, 'joinCodes', 'AB34CD')));
+    await assertFails(setDoc(doc(db, 'joinCodes', 'XY34ZW'), { groupId: 'g1', createdAt: serverTimestamp() }));
+    await assertFails(getDoc(doc(db, 'invites/9876543210/groups', 'g1')));
+    await assertFails(setDoc(doc(db, 'invites/9876543210/groups', 'g2'), { groupName: 'Goa', joinCode6: 'AB34CD' }));
+  });
+
+  it('users: owner can create, read, and update with server timestamp; client timestamp and other users fail', async () => {
+    const aliceDb = authed('alice');
+    const bobDb = authed('bob');
+    const aliceRef = doc(aliceDb, 'users', 'alice');
+
+    await assertSucceeds(setDoc(aliceRef, { displayName: 'Alice', phone10: '9876543210', updatedAt: serverTimestamp() }));
+    await assertSucceeds(getDoc(aliceRef));
+    await assertSucceeds(updateDoc(aliceRef, { displayName: 'Alice K', updatedAt: serverTimestamp() }));
+
+    await assertFails(updateDoc(aliceRef, { displayName: 'Bad', updatedAt: Timestamp.fromMillis(12345) }));
+    await assertFails(getDoc(doc(bobDb, 'users', 'alice')));
+    await assertFails(setDoc(doc(bobDb, 'users', 'alice'), { displayName: 'Bob', updatedAt: serverTimestamp() }));
+    await assertFails(updateDoc(doc(bobDb, 'users', 'alice'), { displayName: 'Bob', updatedAt: serverTimestamp() }));
+  });
+
+  it('phoneClaims: user can claim 10-digit phone once; others cannot claim, read, overwrite, or list', async () => {
+    const aliceDb = authed('alice');
+    const bobDb = authed('bob');
+    const claimRefAlice = doc(aliceDb, 'phoneClaims', '9876543210');
+
+    await assertFails(setDoc(doc(aliceDb, 'phoneClaims', '98765'), { uid: 'alice', claimedAt: serverTimestamp() }));
+    await assertFails(setDoc(doc(aliceDb, 'phoneClaims', '9876543210'), { uid: 'bob', claimedAt: serverTimestamp() }));
+    await assertSucceeds(setDoc(claimRefAlice, { uid: 'alice', claimedAt: serverTimestamp() }));
+
+    await assertFails(setDoc(doc(bobDb, 'phoneClaims', '9876543210'), { uid: 'bob', claimedAt: serverTimestamp() }));
+    await assertFails(updateDoc(claimRefAlice, { uid: 'alice', claimedAt: serverTimestamp() }));
+    await assertFails(getDoc(doc(bobDb, 'phoneClaims', '9876543210')));
+    await assertFails(getDocs(collection(aliceDb, 'phoneClaims')));
+
+    await assertSucceeds(getDoc(claimRefAlice));
+    await assertSucceeds(deleteDoc(claimRefAlice));
+  });
+
+  it('groups create: creator must be sole member and organizer with valid joinCode6', async () => {
+    const aliceDb = authed('alice');
+
+    await assertFails(setDoc(doc(aliceDb, 'groups', 'g1'), {
+      name: 'Goa',
+      createdByUid: 'alice',
+      memberUids: ['alice', 'bob'],
+      organizerUids: ['alice'],
+      joinCode6: 'AB34CD',
+      updatedAt: serverTimestamp()
+    }));
+
+    await assertFails(setDoc(doc(aliceDb, 'groups', 'g2'), {
+      name: 'Goa',
+      createdByUid: 'alice',
+      memberUids: ['alice'],
+      organizerUids: ['alice'],
+      joinCode6: '01BAD!',
+      updatedAt: serverTimestamp()
+    }));
+
+    await assertSucceeds(setDoc(doc(aliceDb, 'groups', 'g3'), {
+      name: 'Goa',
+      createdByUid: 'alice',
+      memberUids: ['alice'],
+      organizerUids: ['alice'],
+      joinCode6: 'AB34CD',
+      updatedAt: serverTimestamp()
+    }));
+  });
+
+  it('groups read: member can get and query own groups; non-member and unfiltered list fail', async () => {
+    await seedGroup({ gid: 'g1', memberUids: ['alice', 'bob'], organizerUids: ['alice'] });
+    const aliceDb = authed('alice');
+    const charlieDb = authed('charlie');
+
+    await assertSucceeds(getDoc(doc(aliceDb, 'groups', 'g1')));
+    await assertFails(getDoc(doc(charlieDb, 'groups', 'g1')));
+
+    await assertSucceeds(getDocs(query(collection(aliceDb, 'groups'), where('memberUids', 'array-contains', 'alice'))));
+    await assertFails(getDocs(collection(aliceDb, 'groups')));
+  });
+
+  it('selfJoin: non-member with matching joinProof can add only themselves', async () => {
+    await seedGroup({ gid: 'g1', memberUids: ['alice'], organizerUids: ['alice'], joinCode6: 'AB34CD' });
+    const charlieDb = authed('charlie');
+    const ref = doc(charlieDb, 'groups', 'g1');
+
+    await assertFails(updateDoc(ref, {
+      memberUids: ['alice', 'charlie'],
+      joinProof: 'WRONGC',
+      updatedAt: serverTimestamp()
+    }));
+    await assertFails(updateDoc(ref, {
+      memberUids: ['alice', 'bob', 'charlie'],
+      joinProof: 'AB34CD',
+      updatedAt: serverTimestamp()
+    }));
+    await assertFails(updateDoc(ref, {
+      name: 'Hijacked',
+      memberUids: ['alice', 'charlie'],
+      joinProof: 'AB34CD',
+      updatedAt: serverTimestamp()
+    }));
+    await assertFails(updateDoc(ref, {
+      organizerUids: ['alice', 'charlie'],
+      memberUids: ['alice', 'charlie'],
+      joinProof: 'AB34CD',
+      updatedAt: serverTimestamp()
+    }));
+
+    await assertSucceeds(updateDoc(ref, {
+      memberUids: ['alice', 'charlie'],
+      joinProof: 'AB34CD',
+      updatedAt: serverTimestamp()
+    }));
+  });
+
+  it('memberUpdate: non-organizer member can rename trip; cannot mutate membership, organizers, code, or creator', async () => {
+    await seedGroup({ gid: 'g1', memberUids: ['alice', 'bob'], organizerUids: ['alice'] });
+    const bobDb = authed('bob');
+    const ref = doc(bobDb, 'groups', 'g1');
+
+    await assertSucceeds(updateDoc(ref, { name: 'Goa Summer', updatedAt: serverTimestamp() }));
+    await assertFails(updateDoc(ref, { memberUids: ['bob'], updatedAt: serverTimestamp() }));
+    await assertFails(updateDoc(ref, { organizerUids: ['alice', 'bob'], updatedAt: serverTimestamp() }));
+    await assertFails(updateDoc(ref, { joinCode6: 'ZZ99ZZ', updatedAt: serverTimestamp() }));
+    await assertFails(updateDoc(ref, { createdByUid: 'bob', updatedAt: serverTimestamp() }));
+  });
+
+  it('organizerUpdate: organizer can remove a member or promote a member; cannot empty or promote non-member', async () => {
+    await seedGroup({ gid: 'g1', memberUids: ['alice', 'bob', 'charlie'], organizerUids: ['alice'] });
+    const aliceDb = authed('alice');
+    const ref = doc(aliceDb, 'groups', 'g1');
+
+    await assertFails(updateDoc(ref, { organizerUids: [], updatedAt: serverTimestamp() }));
+    await assertFails(updateDoc(ref, { organizerUids: ['alice', 'outsider'], updatedAt: serverTimestamp() }));
+
+    await assertSucceeds(updateDoc(ref, {
+      memberUids: ['alice', 'bob'],
+      organizerUids: ['alice', 'bob'],
+      updatedAt: serverTimestamp()
+    }));
+  });
+
+  it('selfLeave: member removes self; co-organizer removes self; cannot drop others; last organizer cannot leave', async () => {
+    await seedGroup({ gid: 'g1', memberUids: ['alice', 'bob', 'charlie'], organizerUids: ['alice', 'bob'] });
+    const bobDb = authed('bob');
+    const charlieDb = authed('charlie');
+    const aliceDb = authed('alice');
+
+    await assertFails(updateDoc(doc(charlieDb, 'groups', 'g1'), {
+      memberUids: ['alice', 'bob'],
+      organizerUids: ['alice'],
+      updatedAt: serverTimestamp()
+    }));
+
+    await assertSucceeds(updateDoc(doc(charlieDb, 'groups', 'g1'), {
+      memberUids: ['alice', 'bob'],
+      organizerUids: ['alice', 'bob'],
+      updatedAt: serverTimestamp()
+    }));
+
+    await assertSucceeds(updateDoc(doc(bobDb, 'groups', 'g1'), {
+      memberUids: ['alice'],
+      organizerUids: ['alice'],
+      updatedAt: serverTimestamp()
+    }));
+
+    await assertFails(updateDoc(doc(aliceDb, 'groups', 'g1'), {
+      memberUids: [],
+      organizerUids: [],
+      updatedAt: serverTimestamp()
+    }));
+  });
+
+  it('groups delete always fails even for organizer/creator', async () => {
+    await seedGroup({ gid: 'g1', memberUids: ['alice'], organizerUids: ['alice'] });
+    await assertFails(deleteDoc(doc(authed('alice'), 'groups', 'g1')));
+  });
+
+  it('expenses: valid create, type/sign/deleted checks, monotonic version, server timestamp, no hard delete', async () => {
+    await seedGroup({ gid: 'g1', memberUids: ['alice', 'bob'], organizerUids: ['alice'] });
+    const aliceDb = authed('alice');
+    const charlieDb = authed('charlie');
+    const expRef = doc(aliceDb, 'groups/g1/expenses', 'exp_1');
+
+    const validBase = {
+      payerId: 'm_alice',
+      totalAmountCents: 15000,
+      version: 2,
+      deleted: false,
+      splits: [{ memberId: 'm_alice', baseClaimedCents: 7500, finalOwedCents: 7500, plusOneCent: false }],
+      updatedAt: serverTimestamp()
+    };
+
+    await assertFails(setDoc(doc(aliceDb, 'groups/g1/expenses', 'bad_float'), {
+      ...validBase,
+      totalAmountCents: 10.5
+    }));
+    await assertFails(setDoc(doc(aliceDb, 'groups/g1/expenses', 'bad_neg'), {
+      ...validBase,
+      totalAmountCents: -100
+    }));
+    await assertFails(setDoc(doc(aliceDb, 'groups/g1/expenses', 'bad_del'), {
+      payerId: 'm_alice',
+      totalAmountCents: 1000,
+      version: 1,
+      splits: [],
+      updatedAt: serverTimestamp()
+    }));
+    await assertFails(setDoc(doc(aliceDb, 'groups/g1/expenses', 'bad_ts'), {
+      ...validBase,
+      updatedAt: Timestamp.fromMillis(5000)
+    }));
+    await assertFails(setDoc(doc(charlieDb, 'groups/g1/expenses', 'bad_nonmember'), validBase));
+
+    await assertSucceeds(setDoc(expRef, validBase));
+    await assertFails(getDoc(doc(charlieDb, 'groups/g1/expenses', 'exp_1')));
+
+    await assertFails(updateDoc(expRef, { ...validBase, version: 1 }));
+    await assertSucceeds(updateDoc(expRef, { ...validBase, version: 2 }));
+    await assertSucceeds(updateDoc(expRef, { ...validBase, version: 3, deleted: true }));
+    await assertFails(deleteDoc(expRef));
+  });
+
+  it('settlements: valid create by member; non-positive or float fails; non-member and delete fail', async () => {
+    await seedGroup({ gid: 'g1', memberUids: ['alice', 'bob'], organizerUids: ['alice'] });
+    const aliceDb = authed('alice');
+    const charlieDb = authed('charlie');
+    const settleRef = doc(aliceDb, 'groups/g1/settlements', 'advance_1');
+
+    await assertFails(setDoc(settleRef, { amountCents: 0, deleted: false, updatedAt: serverTimestamp() }));
+    await assertFails(setDoc(settleRef, { amountCents: 50.5, deleted: false, updatedAt: serverTimestamp() }));
+    await assertFails(setDoc(doc(charlieDb, 'groups/g1/settlements', 's2'), {
+      amountCents: 5000,
+      deleted: false,
+      updatedAt: serverTimestamp()
+    }));
+
+    await assertSucceeds(setDoc(settleRef, { amountCents: 5000, deleted: false, updatedAt: serverTimestamp() }));
+    await assertFails(deleteDoc(settleRef));
+  });
+
+  it('members subcollection: member can create/update; non-member cannot read; only organizer can delete', async () => {
+    await seedGroup({ gid: 'g1', memberUids: ['alice', 'bob'], organizerUids: ['alice'] });
+    const aliceDb = authed('alice');
+    const bobDb = authed('bob');
+    const charlieDb = authed('charlie');
+
+    await assertSucceeds(setDoc(doc(bobDb, 'groups/g1/members', 'm_bob'), {
+      name: 'Bob',
+      updatedAt: serverTimestamp()
+    }));
+    await assertSucceeds(updateDoc(doc(bobDb, 'groups/g1/members', 'm_bob'), {
+      name: 'Robert',
+      updatedAt: serverTimestamp()
+    }));
+    await assertFails(getDoc(doc(charlieDb, 'groups/g1/members', 'm_bob')));
+    await assertFails(deleteDoc(doc(bobDb, 'groups/g1/members', 'm_bob')));
+    await assertSucceeds(deleteDoc(doc(aliceDb, 'groups/g1/members', 'm_bob')));
+  });
+
+  it('extras: member can read, write, and delete; non-member is denied', async () => {
+    await seedGroup({ gid: 'g1', memberUids: ['alice', 'bob'], organizerUids: ['alice'] });
+    const bobDb = authed('bob');
+    const charlieDb = authed('charlie');
+    const extraRef = doc(bobDb, 'groups/g1/extras', 'categories');
+
+    await assertFails(setDoc(doc(charlieDb, 'groups/g1/extras', 'categories'), { items: [], updatedAt: serverTimestamp() }));
+    await assertSucceeds(setDoc(extraRef, { items: ['Food'], updatedAt: serverTimestamp() }));
+    await assertSucceeds(getDoc(extraRef));
+    await assertFails(getDoc(doc(charlieDb, 'groups/g1/extras', 'categories')));
+    await assertFails(deleteDoc(doc(charlieDb, 'groups/g1/extras', 'categories')));
+    await assertSucceeds(deleteDoc(extraRef));
+  });
+
+  it('joinCodes: signed-in user can get; list fails; member creates for own group only; only organizer deletes', async () => {
+    await seedGroup({ gid: 'g1', memberUids: ['alice', 'bob'], organizerUids: ['alice'], joinCode6: 'AB34CD' });
+    const aliceDb = authed('alice');
+    const bobDb = authed('bob');
+    const charlieDb = authed('charlie');
+
+    await assertFails(setDoc(doc(charlieDb, 'joinCodes', 'AB34CD'), { groupId: 'g1', createdAt: serverTimestamp() }));
+    await assertFails(setDoc(doc(bobDb, 'joinCodes', 'ZZ99ZZ'), { groupId: 'g1', createdAt: serverTimestamp() }));
+    await assertSucceeds(setDoc(doc(bobDb, 'joinCodes', 'AB34CD'), { groupId: 'g1', createdAt: serverTimestamp() }));
+
+    await assertSucceeds(getDoc(doc(charlieDb, 'joinCodes', 'AB34CD')));
+    await assertFails(getDocs(collection(aliceDb, 'joinCodes')));
+    await assertFails(deleteDoc(doc(bobDb, 'joinCodes', 'AB34CD')));
+    await assertSucceeds(deleteDoc(doc(aliceDb, 'joinCodes', 'AB34CD')));
+  });
+
+  it('invites: member creates with real code; wrong code fails; claimant reads and deletes; other signed-in user cannot read', async () => {
+    await seedGroup({ gid: 'g1', memberUids: ['alice'], organizerUids: ['alice'], joinCode6: 'AB34CD' });
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      await setDoc(doc(ctx.firestore(), 'phoneClaims', '9876543210'), {
+        uid: 'bob',
+        claimedAt: Timestamp.fromMillis(1000)
+      });
+    });
+
+    const aliceDb = authed('alice');
+    const bobDb = authed('bob');
+    const charlieDb = authed('charlie');
+
+    await assertFails(setDoc(doc(aliceDb, 'invites/9876543210/groups', 'g1'), {
+      groupName: 'Goa Trip',
+      joinCode6: 'WRONG6'
+    }));
+    await assertSucceeds(setDoc(doc(aliceDb, 'invites/9876543210/groups', 'g1'), {
+      groupName: 'Goa Trip',
+      joinCode6: 'AB34CD'
+    }));
+
+    await assertFails(getDoc(doc(charlieDb, 'invites/9876543210/groups', 'g1')));
+    await assertSucceeds(getDoc(doc(bobDb, 'invites/9876543210/groups', 'g1')));
+    await assertSucceeds(deleteDoc(doc(bobDb, 'invites/9876543210/groups', 'g1')));
+  });
+});

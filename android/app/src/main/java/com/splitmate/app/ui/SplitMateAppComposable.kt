@@ -467,7 +467,11 @@ fun SplitMateApp(viewModel: SplitMateViewModel) {
                         }
                     }
                 },
-                onClearVaultClick = { viewModel.clearLocalVault() }
+                onClearVaultClick = { viewModel.clearLocalVault() },
+                accountState = uiState.account,
+                accountSignInAvailable = uiState.accountSignInAvailable,
+                onGoogleSignIn = { viewModel.signInWithGoogle(context) },
+                onGoogleSignOut = { viewModel.signOutOfGoogle() }
             )
         }
     }
