@@ -634,4 +634,54 @@ describe('SplitMate Firestore rules', () => {
       updatedAt: serverTimestamp()
     }));
   });
+
+  it('Step 4b phone invites: claim, publish, list, join with the invite code, delete', async () => {
+    await seedGroup({ gid: 'g_inv', memberUids: ['alice'], organizerUids: ['alice'], joinCode6: 'AB34CD' });
+    const aliceDb = authed('alice');
+    const bobDb = authed('bob');
+    const charlieDb = authed('charlie');
+    const phone = '9876543210';
+
+    // Bob claims his number: get on a missing claim is allowed, then create.
+    await assertSucceeds(getDoc(doc(bobDb, 'phoneClaims', phone)));
+    await assertSucceeds(setDoc(doc(bobDb, 'phoneClaims', phone), { uid: 'bob', claimedAt: serverTimestamp() }));
+    // Charlie cannot take or read the same number.
+    await assertFails(setDoc(doc(charlieDb, 'phoneClaims', phone), { uid: 'charlie', claimedAt: serverTimestamp() }));
+    await assertFails(getDoc(doc(charlieDb, 'phoneClaims', phone)));
+
+    // Alice (member) publishes the invite exactly as the app writes it.
+    const inviteRef = doc(aliceDb, `invites/${phone}/groups`, 'g_inv');
+    await assertSucceeds(setDoc(inviteRef, {
+      groupName: 'Goa Trip',
+      inviterName: 'Alice',
+      joinCode6: 'AB34CD',
+      currencyCode: 'INR',
+      createdAt: serverTimestamp()
+    }));
+    // A non-member cannot publish an invite, even with the right code.
+    await assertFails(setDoc(doc(charlieDb, `invites/${phone}/groups`, 'g_inv'), {
+      groupName: 'Goa Trip',
+      joinCode6: 'AB34CD'
+    }));
+
+    // Bob lists his invites; Charlie cannot; an unclaimed number cannot be listed.
+    const listed = await assertSucceeds(getDocs(collection(bobDb, `invites/${phone}/groups`)));
+    assert.equal(listed.size, 1);
+    assert.equal(listed.docs[0].id, 'g_inv');
+    await assertFails(getDocs(collection(charlieDb, `invites/${phone}/groups`)));
+    await assertFails(getDocs(collection(bobDb, 'invites/9000000000/groups')));
+
+    // Bob joins with the code from the invite, then removes the invite.
+    await assertSucceeds(updateDoc(doc(bobDb, 'groups', 'g_inv'), {
+      memberUids: arrayUnion('bob'),
+      joinProof: listed.docs[0].data().joinCode6,
+      updatedAt: serverTimestamp()
+    }));
+    await assertSucceeds(deleteDoc(doc(bobDb, `invites/${phone}/groups`, 'g_inv')));
+
+    // A member can withdraw an invite; the claimant can release the number.
+    await assertSucceeds(setDoc(inviteRef, { groupName: 'Goa Trip', joinCode6: 'AB34CD' }));
+    await assertSucceeds(deleteDoc(inviteRef));
+    await assertSucceeds(deleteDoc(doc(bobDb, 'phoneClaims', phone)));
+  });
 });

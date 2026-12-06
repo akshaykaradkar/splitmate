@@ -2917,37 +2917,7 @@ fun EditFriendUpiDialog(
                         )
                     }
 
-                    // v2.3.5 (#7): optional real UPI ID. Left blank -> "<phone>@upi" is derived;
-                    // a typed VPA (e.g. rohan@okaxis) is kept and never overwritten by phone edits.
-                    OutlinedTextField(
-                        value = activeDraft.vpa,
-                        onValueChange = { newVpa ->
-                            memberDrafts[activeMember.memberId] = activeDraft.copy(vpa = newVpa.trim(), vpaTouched = true)
-                        },
-                        label = { Text("UPI ID (optional)", fontFamily = SplitMateBrandFontFamily, fontSize = 12.sp) },
-                        placeholder = {
-                            Text(
-                                text = "e.g. name@okaxis (blank = phone@upi)",
-                                fontFamily = SplitMateBrandFontFamily,
-                                fontSize = 12.sp,
-                                color = QuickExpenseThemeTokens.TextSecondary
-                            )
-                        },
-                        singleLine = true,
-                        keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
-                            keyboardType = androidx.compose.ui.text.input.KeyboardType.Email
-                        ),
-                        shape = RoundedCornerShape(14.dp),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = QuickExpenseThemeTokens.SageText,
-                            unfocusedBorderColor = QuickExpenseThemeTokens.BorderLight,
-                            focusedContainerColor = QuickExpenseThemeTokens.SurfaceKeypad,
-                            unfocusedContainerColor = QuickExpenseThemeTokens.SurfaceKeypad,
-                            focusedTextColor = QuickExpenseThemeTokens.PrimaryDark,
-                            unfocusedTextColor = QuickExpenseThemeTokens.PrimaryDark
-                        ),
-                        modifier = Modifier.fillMaxWidth()
-                    )
+                    // rc30: the per-member UPI ID field is hidden; an existing UPI ID is kept as it is.
 
                     // 3. Pick / Replace from Contacts Button (Opens In-App ContactPickerBottomSheet)
                     Button(

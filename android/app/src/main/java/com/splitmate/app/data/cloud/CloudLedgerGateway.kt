@@ -17,9 +17,16 @@ sealed interface LiveSyncStatus {
     data class Active(val readyGroups: Int, val totalGroups: Int) : LiveSyncStatus
 }
 
+/** Whether this Google account holds the claim on the user's phone number (needed to receive invites). */
+enum class PhoneClaimState { NONE, OWNED, TAKEN }
+
 interface CloudLedgerGateway {
     val remoteChanges: SharedFlow<String>
     val status: StateFlow<LiveSyncStatus>
+
+    /** Fires when a new invite for the claimed phone number arrives while the app is open. */
+    val inviteChanges: SharedFlow<Unit>
+    val phoneClaim: StateFlow<PhoneClaimState>
     fun setGroups(uid: String?, groups: List<CloudGroupRef>)
 
     /** Server-confirmed records of the group, or null when not attached / not confirmed (offline). */
@@ -39,4 +46,25 @@ interface CloudLedgerGateway {
 
     /** Removes the signed-in user from `groups/{groupId}` (or closes a solo group). Persists retry state if offline. */
     suspend fun leaveGroup(groupId: String): Boolean
+
+    /**
+     * Claims `phoneClaims/{phone10}` for the signed-in user (first account wins; the number is not
+     * verified). OWNED also starts listening for invites to that number.
+     */
+    suspend fun claimPhone(phone10: String): PhoneClaimState
+
+    /** Invites waiting for the claimed number, or null when not claimed / offline / signed out. */
+    suspend fun fetchInvites(phone10: String): List<CloudGroupRef>?
+
+    /**
+     * Writes `invites/{phone10}/groups/{gid}` once per (group, number, code); later calls are no-ops
+     * until [deleteInvite] clears it. Returns false when the write failed.
+     */
+    suspend fun publishInvite(phone10: String, ref: CloudGroupRef, inviterName: String): Boolean
+
+    /**
+     * Deletes an invite. With [onlyIfPublishedHere] the delete is skipped unless this phone wrote it
+     * (used for members seen as removed on a passive sync).
+     */
+    suspend fun deleteInvite(phone10: String, groupId: String, onlyIfPublishedHere: Boolean = false): Boolean
 }

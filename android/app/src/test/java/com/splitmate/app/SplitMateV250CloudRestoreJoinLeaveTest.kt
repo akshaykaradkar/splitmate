@@ -89,6 +89,7 @@ class SplitMateV250CloudRestoreJoinLeaveTest {
     fun tearDown() {
         CloudGroupSyncRepository.cloudLedger = null
         CloudGroupSyncRepository.ntfyDisabledForTests = false
+        CloudGroupSyncRepository.ntfyRequestLogForTests = null
         CloudGroupSyncRepository.resetInMemoryStateForTests()
         openDbs.forEach { it.close() }
         openDbs.clear()
@@ -565,4 +566,48 @@ class SplitMateV250CloudRestoreJoinLeaveTest {
             Dispatchers.resetMain()
         }
     }
+
+    @Test
+    fun `RJ_11 restoring a trip from Firebase sends nothing to the old sync server, and neither does the next passive sync`() =
+        runBlocking {
+            val gid = "grp_restore_fast"
+            seedTripOnServer(
+                groupId = gid,
+                groupName = "Hampi",
+                joinCode6 = "FG78HJ",
+                memberUids = listOf("uid_a", "uid_b")
+            )
+            gateway.uid = "uid_b"
+            CloudGroupSyncRepository.cloudLedger = CloudLedgerBridge(gateway)
+            val requests = java.util.Collections.synchronizedList(mutableListOf<String>())
+            CloudGroupSyncRepository.ntfyRequestLogForTests = requests
+
+            val dao = newDb()
+            val summary = CloudGroupSyncRepository.restoreAndSyncAllForVerifiedPhone(
+                context = context,
+                dao = dao,
+                phone10 = phoneB
+            )
+            assertEquals(1, summary.cloudRestoredGroupsCount)
+            assertNotNull(dao.getGroupById(gid))
+
+            val groupTopic = CloudGroupSyncRepository.groupTopicForGroupId(gid)
+            val afterRestore = requests.toList()
+            assertTrue(afterRestore.none { it.startsWith("POST") }, "Restore must not upload to ntfy: $afterRestore")
+            assertTrue(afterRestore.none { groupTopic in it }, "Restore must not download the trip from ntfy: $afterRestore")
+
+            // The next ordinary background sync may download once, but must not re-announce the trip
+            // to every member (that burst is what made a fresh install slow).
+            CloudGroupSyncRepository.syncGroupWithCloud(
+                context = context,
+                dao = dao,
+                groupId = gid,
+                localUserPhone10 = phoneB,
+                localUserName = "Bob",
+                isLocalMutation = false
+            )
+            val afterSecondSync = requests.toList()
+            assertTrue(afterSecondSync.none { it.startsWith("POST") }, "Passive sync must not re-announce: $afterSecondSync")
+            assertEquals(1, afterSecondSync.count { it.startsWith("GET") && groupTopic in it })
+        }
 }

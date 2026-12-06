@@ -40,6 +40,9 @@ import com.splitmate.app.data.CloudGroupSyncRepository
 import com.splitmate.app.data.PhoneIdentityValidator
 import com.splitmate.app.data.UserProfileEntity
 
+/** Name the app shows until the person has entered their own (never a real person's name). */
+const val DEFAULT_USER_NAME: String = "You"
+
 data class GroupSyncExportBundle(
     val groupId: String,
     val groupName: String,
@@ -81,8 +84,8 @@ data class GroupSyncMergeResult(
 
 data class SplitMateUiState(
     val hasRegisteredProfile: Boolean = true,
-    val currentUserName: String = "Akshay",
-    val currentUserSeed: String = "Akshay|Masculine",
+    val currentUserName: String = DEFAULT_USER_NAME,
+    val currentUserSeed: String = "You|Masculine",
     val currentUserCountry: String = "India",
     val userUpiId: String = "",
     val userPhone: String = "",
@@ -622,6 +625,17 @@ class SplitMateViewModel(
                 }
             }
             viewModelScope.launch {
+                // A phone-number invite arrived while the app is open: pick it up now.
+                var inviteSyncJob: Job? = null
+                cloudLedgerGateway.inviteChanges.collect {
+                    inviteSyncJob?.cancel()
+                    inviteSyncJob = viewModelScope.launch {
+                        delay(400L)
+                        syncAllGroupsWithCloud(context = appContext, silent = true)
+                    }
+                }
+            }
+            viewModelScope.launch {
                 cloudLedgerGateway.remoteChanges.collect { gid ->
                     cloudSyncJobs[gid]?.cancel()
                     cloudSyncJobs[gid] = viewModelScope.launch {
@@ -633,9 +647,14 @@ class SplitMateViewModel(
             viewModelScope.launch {
                 combine(
                     cloudLedgerGateway.status,
-                    bridge.pendingUploadCount
-                ) { s, notUploaded ->
-                    com.splitmate.app.ui.account.liveSyncLine(s, notUploaded)
+                    bridge.pendingUploadCount,
+                    cloudLedgerGateway.phoneClaim
+                ) { s, notUploaded, claim ->
+                    com.splitmate.app.ui.account.liveSyncLine(
+                        status = s,
+                        notUploaded = notUploaded,
+                        phoneTaken = claim == com.splitmate.app.data.cloud.PhoneClaimState.TAKEN
+                    )
                 }.collect { nextLine ->
                     _uiState.update { curr ->
                         if (curr.liveSyncLine == nextLine) curr else curr.copy(liveSyncLine = nextLine)
@@ -831,11 +850,11 @@ class SplitMateViewModel(
             ExpenseGroupEntity("g_mission", "Mission Apt Roommates", "INR", isDemoSeed = true)
         )
         val initialMembers = listOf(
-            GroupMemberEntity("m_1", "g_tahoe", "Akshay", "Akshay", isCurrentUser = true),
+            GroupMemberEntity("m_1", "g_tahoe", "You", "You", isCurrentUser = true),
             GroupMemberEntity("m_2", "g_tahoe", "Sam", "Sam", isCurrentUser = false),
             GroupMemberEntity("m_3", "g_tahoe", "Priya", "Priya", isCurrentUser = false),
             GroupMemberEntity("m_4", "g_tahoe", "Maya", "Maya", isCurrentUser = false),
-            GroupMemberEntity("m_1_apt", "g_mission", "Akshay", "Akshay", isCurrentUser = true),
+            GroupMemberEntity("m_1_apt", "g_mission", "You", "You", isCurrentUser = true),
             GroupMemberEntity("m_5_apt", "g_mission", "Rohan", "Rohan", isCurrentUser = false),
             GroupMemberEntity("m_6_apt", "g_mission", "Sneha", "Sneha", isCurrentUser = false)
         )
@@ -1894,7 +1913,7 @@ class SplitMateViewModel(
     }
 
     fun updateUserProfile(newName: String, newPhone: String, newSeedOrCurrency: String, newUpiId: String? = null) {
-        val cleanName = newName.replace("|", " ").trim().ifEmpty { "Akshay" }
+        val cleanName = newName.replace("|", " ").trim().ifEmpty { "You" }
         val cleanPhone = com.splitmate.app.data.PhoneIdentityValidator.normalizeIndianPhone10(newPhone)
         var resolvedSeed = ""
         var resolvedUpi = ""
@@ -5610,6 +5629,16 @@ class SplitMateViewModel(
                     inviteStatus = if (isMe) "JOINED" else m.inviteStatus
                 )
             }
+        } else if (
+            !state.hasRegisteredProfile ||
+            (state.currentUserName == DEFAULT_USER_NAME &&
+                PhoneIdentityValidator.extractMemberPhone10(state.userPhone, state.userUpiId).isEmpty())
+        ) {
+            // rc30: no profile yet (trip link opened before setup, or still the placeholder name and no
+            // phone). There is nothing to identify this person with, so nobody is claimed and no
+            // placeholder member is added; finishing setup claims the right row by phone or name.
+            resolvedPerspectiveMemberId = ""
+            finalGroupMembers = mergedMembersUnlocked.map { it.copy(isCurrentUser = false) }
         } else {
             // PA-8: Uninvited user importing capsule or QR code — never adopt remote sender's isCurrentUser flag;
             // append a new GroupMemberEntity for the local user with isCurrentUser = true and inviteStatus = "JOINED".

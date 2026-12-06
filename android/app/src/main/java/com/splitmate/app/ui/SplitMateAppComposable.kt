@@ -1037,7 +1037,7 @@ fun SplitMateCloudOtpOnboardingScreen(
                         value = onboardingName,
                         onValueChange = { onboardingName = it },
                         label = { Text("Your Name", fontFamily = SplitMateTheme.FontRounded) },
-                        placeholder = { Text("e.g. Akshay Karadkar") },
+                        placeholder = { Text("First and last name") },
                         leadingIcon = {
                             Icon(Icons.Rounded.Person, contentDescription = null, tint = SplitMateTheme.PrimaryDark)
                         },
@@ -4192,7 +4192,7 @@ fun LedgersDashboardScreen(
                                         context = context,
                                         rawPhone = upgradePhoneInput,
                                         enteredPin4 = upgradeOtpInput,
-                                        fallbackUserName = uiState.currentUserName.ifBlank { "Akshay" },
+                                        fallbackUserName = uiState.currentUserName.ifBlank { "You" },
                                         fallbackUpiId = uiState.userUpiId.ifBlank { "$clean10@upi" },
                                         avatarStyleId = parsedDescriptor.styleId,
                                         avatarColorPresetId = parsedDescriptor.colorPresetId,

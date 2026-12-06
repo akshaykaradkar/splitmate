@@ -147,7 +147,9 @@ class SplitMateV240Rc22KeypadAndQaBugfixTest {
     @Test
     fun `RC22_03 QA audit P1 and P2 fixes are wired across Settings, Dialogs, Explore, Stay and Audit`() {
         val settings = src("ui/screens/OnboardingAndSettingsScreens.kt")
-        assertTrue(settings.contains("UPI ID (optional, for receiving payments)"))
+        // rc30: the UPI ID field is hidden; the saved value still travels with the profile save.
+        assertTrue(!settings.contains("UPI ID (optional"))
+        assertTrue(!src("ui/screens/QuickExpenseAndGuideScreens.kt").contains("UPI ID (optional)"))
         assertTrue(settings.contains("onSaveProfile(clean, cleanPhone, encodedSeed, editedUpiId.trim())"))
         assertTrue(settings.contains("containerColor = MaterialTheme.colorScheme.error"))
 

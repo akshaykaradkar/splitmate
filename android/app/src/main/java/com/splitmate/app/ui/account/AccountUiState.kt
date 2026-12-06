@@ -12,7 +12,7 @@ sealed interface AccountUiState {
     data class Error(val message: String) : AccountUiState
 }
 
-fun liveSyncLine(status: LiveSyncStatus, notUploaded: Int = 0): String? {
+fun liveSyncLine(status: LiveSyncStatus, notUploaded: Int = 0, phoneTaken: Boolean = false): String? {
     val base = when (status) {
         LiveSyncStatus.SignedOut -> return null
         is LiveSyncStatus.Active -> when {
@@ -26,11 +26,15 @@ fun liveSyncLine(status: LiveSyncStatus, notUploaded: Int = 0): String? {
             else -> "Connecting live sync… ${status.readyGroups} of ${status.totalGroups} trips ready."
         }
     }
-    if (notUploaded <= 0) return base
-    val suffix = if (notUploaded == 1) {
-        " 1 record not uploaded yet."
-    } else {
-        " $notUploaded records not uploaded yet."
+    val uploadSuffix = when {
+        notUploaded <= 0 -> ""
+        notUploaded == 1 -> " 1 record not uploaded yet."
+        else -> " $notUploaded records not uploaded yet."
     }
-    return base + suffix
+    val phoneSuffix = if (phoneTaken) {
+        " Your phone number is linked to another Google account, so invites by number will not arrive here."
+    } else {
+        ""
+    }
+    return base + uploadSuffix + phoneSuffix
 }

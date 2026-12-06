@@ -4,6 +4,7 @@ import com.splitmate.app.data.cloud.CloudGroupRef
 import com.splitmate.app.data.cloud.CloudLedgerGateway
 import com.splitmate.app.data.cloud.CloudRecord
 import com.splitmate.app.data.cloud.LiveSyncStatus
+import com.splitmate.app.data.cloud.PhoneClaimState
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -31,6 +32,44 @@ class FakeCloudServer {
     private val groups = LinkedHashMap<String, MutableMap<String, CloudRecord>>()
     private val groupDocs = LinkedHashMap<String, FakeGroupDoc>()
     private val joinCodes = LinkedHashMap<String, String>()
+    private val phoneClaims = LinkedHashMap<String, String>()
+    private val invites = LinkedHashMap<String, LinkedHashMap<String, CloudGroupRef>>()
+    var inviteWriteCount: Int = 0
+        private set
+
+    /** Mirrors `phoneClaims/{phone}`: first account wins. Returns the owning uid after the call. */
+    fun claimPhone(uid: String, phone10: String): String = synchronized(this) {
+        phoneClaims.getOrPut(phone10) { uid }
+    }
+
+    fun phoneOwner(phone10: String): String? = synchronized(this) { phoneClaims[phone10] }
+
+    /** Mirrors the invites create rule: only a member may write, and only with the trip's real code. */
+    fun publishInvite(uid: String, phone10: String, ref: CloudGroupRef): Boolean = synchronized(this) {
+        val doc = groupDocs[ref.groupId] ?: return@synchronized false
+        if (uid !in doc.memberUids || ref.joinCode6.uppercase() != doc.joinCode6) return@synchronized false
+        invites.getOrPut(phone10) { LinkedHashMap() }[ref.groupId] = ref
+        inviteWriteCount++
+        true
+    }
+
+    /** Mirrors the invites read rule: only the account that claimed the number may list them. */
+    fun invitesFor(uid: String, phone10: String): List<CloudGroupRef>? = synchronized(this) {
+        if (phoneClaims[phone10] != uid) return@synchronized null
+        invites[phone10]?.values?.toList().orEmpty()
+    }
+
+    fun inviteExists(phone10: String, groupId: String): Boolean = synchronized(this) {
+        invites[phone10]?.containsKey(groupId) == true
+    }
+
+    /** Mirrors the invites delete rule: a member of the trip or the claimant of the number. */
+    fun deleteInvite(uid: String, phone10: String, groupId: String): Boolean = synchronized(this) {
+        val isMember = groupDocs[groupId]?.memberUids?.contains(uid) == true
+        if (!isMember && phoneClaims[phone10] != uid) return@synchronized false
+        invites[phone10]?.remove(groupId)
+        true
+    }
     val failingPaths = mutableSetOf<String>()
     var writeCount: Int = 0
         private set
@@ -200,6 +239,61 @@ class FakeCloudLedgerGateway(
 
     private val _status = MutableStateFlow<LiveSyncStatus>(LiveSyncStatus.SignedOut)
     override val status: StateFlow<LiveSyncStatus> = _status.asStateFlow()
+
+    private val _inviteChanges = MutableSharedFlow<Unit>(
+        extraBufferCapacity = 4,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
+    override val inviteChanges: SharedFlow<Unit> = _inviteChanges.asSharedFlow()
+
+    private val _phoneClaim = MutableStateFlow(PhoneClaimState.NONE)
+    override val phoneClaim: StateFlow<PhoneClaimState> = _phoneClaim.asStateFlow()
+
+    private var claimedPhone: String = ""
+    private val publishedInviteKeys = HashSet<String>()
+
+    fun emitInviteChange() {
+        _inviteChanges.tryEmit(Unit)
+    }
+
+    override suspend fun claimPhone(phone10: String): PhoneClaimState {
+        val currentUid = uid ?: return PhoneClaimState.NONE
+        if (!online) return PhoneClaimState.NONE
+        val state = if (server.claimPhone(currentUid, phone10) == currentUid) {
+            PhoneClaimState.OWNED
+        } else {
+            PhoneClaimState.TAKEN
+        }
+        claimedPhone = phone10
+        _phoneClaim.value = state
+        return state
+    }
+
+    override suspend fun fetchInvites(phone10: String): List<CloudGroupRef>? {
+        val currentUid = uid ?: return null
+        if (!online || claimedPhone != phone10 || _phoneClaim.value != PhoneClaimState.OWNED) return null
+        return server.invitesFor(currentUid, phone10)?.filter { it.groupId !in pendingLeaveGroupIds }
+    }
+
+    override suspend fun publishInvite(phone10: String, ref: CloudGroupRef, inviterName: String): Boolean {
+        val currentUid = uid ?: return false
+        val key = "${ref.groupId}|$phone10|${ref.joinCode6}"
+        if (key in publishedInviteKeys) return true
+        if (!online) return false
+        val ok = server.publishInvite(currentUid, phone10, ref)
+        if (ok) publishedInviteKeys.add(key)
+        return ok
+    }
+
+    override suspend fun deleteInvite(phone10: String, groupId: String, onlyIfPublishedHere: Boolean): Boolean {
+        val currentUid = uid ?: return false
+        val prefix = "$groupId|$phone10|"
+        if (onlyIfPublishedHere && publishedInviteKeys.none { it.startsWith(prefix) }) return true
+        if (!online) return false
+        val ok = server.deleteInvite(currentUid, phone10, groupId)
+        if (ok) publishedInviteKeys.removeAll { it.startsWith(prefix) }
+        return ok
+    }
 
     fun emitRemoteChange(groupId: String) {
         _remoteChanges.tryEmit(groupId)

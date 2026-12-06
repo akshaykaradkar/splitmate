@@ -390,7 +390,7 @@ fun OnboardingSetupScreen(
                     value = nameText,
                     onValueChange = { nameText = it },
                     label = { Text("Your Name", fontFamily = SplitMateBrandFontFamily, fontWeight = FontWeight.SemiBold) },
-                    placeholder = { Text("e.g. Akshay Karadkar", fontFamily = SplitMateBrandFontFamily) },
+                    placeholder = { Text("First and last name", fontFamily = SplitMateBrandFontFamily) },
                     leadingIcon = {
                         Icon(
                             imageVector = Icons.Rounded.Person,
@@ -520,7 +520,7 @@ fun OnboardingSetupScreen(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun UserSettingsScreen(
-    userName: String = "Akshay",
+    userName: String = "You",
     userPhone: String = "",
     avatarSeed: String = userName,
     upiId: String = "",
@@ -851,40 +851,8 @@ fun UserSettingsScreen(
                                 modifier = Modifier.fillMaxWidth()
                             )
 
-                            OutlinedTextField(
-                                value = editedUpiId,
-                                onValueChange = { editedUpiId = it },
-                                label = {
-                                    Text(
-                                        text = "UPI ID (optional, for receiving payments)",
-                                        fontFamily = SplitMateBrandFontFamily,
-                                        fontWeight = FontWeight.SemiBold
-                                    )
-                                },
-                                placeholder = {
-                                    Text("e.g. yourname@okicici", fontFamily = SplitMateBrandFontFamily)
-                                },
-                                leadingIcon = {
-                                    Icon(
-                                        imageVector = Icons.Rounded.AlternateEmail,
-                                        contentDescription = null,
-                                        tint = textPrimary
-                                    )
-                                },
-                                singleLine = true,
-                                shape = MaterialTheme.shapes.large,
-                                colors = OutlinedTextFieldDefaults.colors(
-                                    focusedTextColor = textPrimary,
-                                    unfocusedTextColor = textPrimary,
-                                    focusedContainerColor = mutedBg.copy(alpha = 0.4f),
-                                    unfocusedContainerColor = mutedBg.copy(alpha = 0.4f),
-                                    focusedBorderColor = textPrimary,
-                                    unfocusedBorderColor = borderColor,
-                                    focusedLabelColor = textPrimary,
-                                    unfocusedLabelColor = textSecondary
-                                ),
-                                modifier = Modifier.fillMaxWidth()
-                            )
+                            // rc30: the UPI ID field is hidden. A saved UPI ID is kept and saved back unchanged;
+                            // Pay uses the phone number when there is none.
 
                             // A. Character Presentation (Male, Female, Neutral)
                             Column(modifier = Modifier.fillMaxWidth()) {

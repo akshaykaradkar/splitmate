@@ -1886,14 +1886,14 @@ class SplitMateV23ExpressiveE2ETest {
         // --- F7 Boundary Cases ---
 
         @Test
-        fun `F7_T2_01 SplitMateViewModel updateUserProfile sanitizes pipe characters and blank names to Akshay fallback`() = runTest {
+        fun `F7_T2_01 SplitMateViewModel updateUserProfile sanitizes pipe characters and blank names to the neutral You fallback`() = runTest {
             val vm = SplitMateViewModel(dao = null, ioDispatcher = testDispatcher)
             vm.updateUserProfile(
                 newName = "   |   ",
                 newPhone = "invalid-phone",
                 newSeedOrCurrency = "Explorer|Neutral|open-peeps|PastelWall"
             )
-            assertEquals("Akshay", vm.uiState.value.currentUserName)
+            assertEquals("You", vm.uiState.value.currentUserName)
             assertEquals("", vm.uiState.value.userPhone)
         }
 

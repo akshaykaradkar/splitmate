@@ -36,6 +36,38 @@ class CloudLedgerBridge(
     suspend fun join(ref: CloudGroupRef, timeoutMs: Long = 20_000L): Boolean =
         gateway.joinGroup(ref, timeoutMs)
 
+    val inviteChanges get() = gateway.inviteChanges
+    val phoneClaim: StateFlow<PhoneClaimState> get() = gateway.phoneClaim
+
+    suspend fun claimPhone(phone10: String): PhoneClaimState = gateway.claimPhone(phone10)
+
+    suspend fun fetchInvites(phone10: String): List<CloudGroupRef>? = gateway.fetchInvites(phone10)
+
+    suspend fun deleteInvite(phone10: String, groupId: String, onlyIfPublishedHere: Boolean = false): Boolean =
+        gateway.deleteInvite(phone10, groupId, onlyIfPublishedHere)
+
+    /**
+     * Publishes an invite for every phone in [invitePhones] and withdraws the ones in
+     * [revokedPhones] ([forceRevokePhones] are deleted even when another phone wrote them).
+     */
+    suspend fun syncInvites(
+        ref: CloudGroupRef,
+        inviterName: String,
+        invitePhones: Set<String>,
+        revokedPhones: Set<String>,
+        forceRevokePhones: Set<String> = emptySet()
+    ) {
+        for (phone in invitePhones) {
+            if (phone in revokedPhones) continue
+            runCatching { gateway.publishInvite(phone, ref, inviterName) }
+        }
+        for (phone in revokedPhones) {
+            runCatching {
+                gateway.deleteInvite(phone, ref.groupId, onlyIfPublishedHere = phone !in forceRevokePhones)
+            }
+        }
+    }
+
     suspend fun leave(groupId: String): Boolean {
         val ok = gateway.leaveGroup(groupId)
         synchronized(failedWritesByGroup) {

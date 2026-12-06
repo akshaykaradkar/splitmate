@@ -88,7 +88,9 @@ data class CloudRestoreSummary(
     val restoredJoinedGroupsCount: Int,
     val discoveredPendingInvitesCount: Int,
     val memberPresenceByPhone: Map<String, Long> = emptyMap(),
-    val cloudRestoredGroupsCount: Int = 0
+    val cloudRestoredGroupsCount: Int = 0,
+    /** Trips that arrived through a phone-number invite in Firebase (not counted as restored). */
+    val cloudInvitedGroupsCount: Int = 0
 )
 
 data class LocalTombstoneStore(
@@ -161,6 +163,10 @@ object CloudGroupSyncRepository {
 
     @Volatile
     internal var ntfyDisabledForTests: Boolean = false
+
+    /** Tests only: when set, every ntfy request is recorded here as "GET <url>" or "POST <topic>". */
+    @Volatile
+    internal var ntfyRequestLogForTests: MutableList<String>? = null
 
     @Volatile
     private var appContext: Context? = null
@@ -1316,6 +1322,7 @@ object CloudGroupSyncRepository {
     }
 
     private suspend fun executeNtfyGetWithBackoff(urlStr: String): List<String>? = withContext(Dispatchers.IO) {
+        ntfyRequestLogForTests?.add("GET $urlStr")
         if (ntfyDisabledForTests) return@withContext null
         val backoffDelaysMs = longArrayOf(800L, 2000L, 4000L)
         for (attempt in 0 until 4) {
@@ -1350,6 +1357,7 @@ object CloudGroupSyncRepository {
     }
 
     private suspend fun executeNtfyPostWithBackoff(topic: String, wirePayload: String): Boolean = withContext(Dispatchers.IO) {
+        ntfyRequestLogForTests?.add("POST $topic")
         if (ntfyDisabledForTests) return@withContext false
         val urlStr = "https://ntfy.sh/$topic"
         val payloadBytes = wirePayload.toByteArray(Charsets.UTF_8)
@@ -2517,16 +2525,25 @@ object CloudGroupSyncRepository {
         // v2.4.0 P1: versions this phone already knows, used while folding the recent cloud snapshots
         // (an older app's stale copy among them loses to a newer version instead of winning by time).
         val preMergeHistory = ExpenseVersionSync.loadHistory(dao, groupId)
-        val (ntfyRemoteDoc, ntfyFetchSucceeded) = fetchRemoteGroupLedgerOutcome(
-            topic = topic,
-            localUserPhone10 = normLocalPhone,
-            localUserAvatarSeed = localAvatarSeed,
-            versionHistory = preMergeHistory
-        )
         // Sync step 2: the Firestore copy (null unless signed in, attached and confirmed by the server).
         val cloudBridge = cloudLedger
         val cloudBase = runCatching { cloudBridge?.snapshot(groupId) }.getOrNull()
         val cloudBaseDoc = cloudBase?.doc
+        // rc30: a trip being restored onto this phone (not here yet, nothing changed locally). It is
+        // only downloaded: nothing is re-uploaded or re-announced through ntfy, which rate-limits and
+        // made a fresh install take minutes. The next normal sync does the usual ntfy round.
+        val restoreMode = !rawExplicitMutation && dao.getGroupById(groupId) == null
+        val (ntfyRemoteDoc, ntfyFetchSucceeded) = if (restoreMode && cloudBaseDoc != null) {
+            // Firebase already has the trip: skip the ntfy download as well.
+            null to false
+        } else {
+            fetchRemoteGroupLedgerOutcome(
+                topic = topic,
+                localUserPhone10 = normLocalPhone,
+                localUserAvatarSeed = localAvatarSeed,
+                versionHistory = preMergeHistory
+            )
+        }
         val remoteDoc = when {
             ntfyRemoteDoc == null -> cloudBaseDoc
             cloudBaseDoc == null -> ntfyRemoteDoc
@@ -2719,6 +2736,10 @@ object CloudGroupSyncRepository {
                 setLastPushedIndexStatus(ctx, groupId, normLocalPhone, "REMOVED")
             }
             runCatching { cloudBridge?.leave(groupId) }
+            if (normLocalPhone.length == 10) {
+                // My own invite must not bring the trip back after I left or was removed.
+                runCatching { cloudBridge?.deleteInvite(normLocalPhone, groupId) }
+            }
             setGroupPendingCloudPush(ctx, groupId, false)
             dao.deleteGroupCascade(groupId)
             return null
@@ -2858,6 +2879,7 @@ object CloudGroupSyncRepository {
         val remoteStructuralHash = ntfyRemoteDoc?.let { computeStructuralLedgerHash(it) }.orEmpty()
         val lastLocalPushedHash = getLastPushedGroupHash(ctx, groupId)
         val shouldPushLedger = when {
+            restoreMode -> false
             forceIndexPush -> true
             !ntfyFetchSucceeded && !hasExplicitMutation -> false
             ntfyRemoteDoc == null -> hasExplicitMutation || ntfyFetchSucceeded
@@ -2889,6 +2911,38 @@ object CloudGroupSyncRepository {
             null
         }
         if (cloudPushOk == true) cloudSyncedConfirmed = true
+        // Phone-number invites: one invite per member with a phone, so the trip shows up on their
+        // phone once they sign in with Google. Written once per member; withdrawn on removal.
+        if (cloudBridge != null && cloudBase != null && mergedDocUpdated.joinCode6.length == 6) {
+            val removedPhones = mergedDocUpdated.removedMemberPhones.keys
+                .map { PhoneIdentityValidator.normalizeIndianPhone10(it) }
+                .filterTo(LinkedHashSet()) { it.length == 10 }
+            val invitePhones = mergedDocUpdated.members.asSequence()
+                .filter { it.inviteStatus.equals("PENDING", ignoreCase = true) }
+                .map { PhoneIdentityValidator.extractMemberPhone10(it.userPhone, it.upiId) }
+                .filterTo(LinkedHashSet()) { it.length == 10 && it != normLocalPhone && it !in removedPhones }
+            val forceRevoke = additionalRemovedMemberPhones.keys
+                .map { PhoneIdentityValidator.normalizeIndianPhone10(it) }
+                .filterTo(LinkedHashSet()) { it.length == 10 }
+            if (invitePhones.isNotEmpty() || removedPhones.isNotEmpty()) {
+                runCatching {
+                    withTimeoutOrNull(12_000L) {
+                        cloudBridge.syncInvites(
+                            ref = CloudGroupRef(
+                                groupId = groupId,
+                                joinCode6 = mergedDocUpdated.joinCode6,
+                                name = mergedDocUpdated.group.name,
+                                currencyCode = mergedDocUpdated.group.currencyCode
+                            ),
+                            inviterName = localUserName,
+                            invitePhones = invitePhones,
+                            revokedPhones = removedPhones,
+                            forceRevokePhones = forceRevoke
+                        )
+                    }
+                }
+            }
+        }
         if (skippedExpenseIds.isNotEmpty() || skippedSettlementIds.isNotEmpty()) {
             // v2.3.6 P0: an edit made during this sync was kept locally; make sure the next sync pushes it.
             setGroupPendingCloudPush(ctx, groupId, true)
@@ -2915,6 +2969,23 @@ object CloudGroupSyncRepository {
             }.forEach { settle ->
                 runCatching { dao.insertSettlement(settle) }
             }
+        }
+
+        if (restoreMode) {
+            // Mark the ntfy discovery records as fresh instead of re-publishing them now; this phone
+            // refreshes them on the normal schedule (the other members' phones keep them alive meanwhile).
+            if (getLastCodePublishEpoch(ctx, groupId) <= 0L) {
+                setLastCodePublishEpoch(ctx, groupId, postMergeMs)
+            }
+            val seededPhones = HashSet<String>()
+            mergedDocUpdated.members.forEach { m ->
+                val p = PhoneIdentityValidator.extractMemberPhone10(m.userPhone, m.upiId)
+                if (p.length == 10 && seededPhones.add(p) && getLastPushedIndexEpoch(ctx, groupId, p) <= 0L) {
+                    setLastPushedIndexStatus(ctx, groupId, p, "${m.inviteStatus.uppercase()}|${mergedDocUpdated.group.name}")
+                    setLastPushedIndexEpoch(ctx, groupId, p, postMergeMs)
+                }
+            }
+            return mergedDocUpdated
         }
 
         // PA-7: Publish / refresh 6-character Join Code pointer on splitmate_v2_code_<CODE6>
@@ -3018,6 +3089,7 @@ object CloudGroupSyncRepository {
             }
         val cloudBridge = cloudLedger
         val cloudJoinedGids = Collections.synchronizedSet(LinkedHashSet<String>())
+        val cloudInviteGids = HashSet<String>()
         if (normPhonePre.length == 10 && cloudBridge != null) {
             val localGroupIds = dao.getAllGroups().mapTo(HashSet()) { it.groupId }
             val discoveredRefs = runCatching { cloudBridge.discover() }.getOrNull().orEmpty()
@@ -3030,6 +3102,26 @@ object CloudGroupSyncRepository {
                     toJoin.add(ref)
                 }
             }
+            // Phone-number invites: claim the number for this Google account, then pick up invites.
+            val claim = runCatching { cloudBridge.claimPhone(normPhonePre) }
+                .getOrDefault(com.splitmate.app.data.cloud.PhoneClaimState.NONE)
+            if (claim == com.splitmate.app.data.cloud.PhoneClaimState.OWNED) {
+                val alreadyQueued = toJoin.mapTo(HashSet()) { it.groupId }
+                val invites = runCatching { cloudBridge.fetchInvites(normPhonePre) }.getOrNull().orEmpty()
+                for (ref in invites) {
+                    when {
+                        // Already on this phone or already a member in Firebase: the invite is used up.
+                        ref.groupId in localGroupIds || ref.groupId in alreadyQueued ->
+                            runCatching { cloudBridge.deleteInvite(normPhonePre, ref.groupId) }
+                        // I left or was removed from this trip on this phone: do not bring it back.
+                        isPhoneRemovedFromGroup(ctxPre, ref.groupId, normPhonePre) -> Unit
+                        else -> {
+                            toJoin.add(ref)
+                            cloudInviteGids.add(ref.groupId)
+                        }
+                    }
+                }
+            }
             if (toJoin.isNotEmpty()) {
                 runCatching {
                     withTimeoutOrNull(25_000L) {
@@ -3037,7 +3129,12 @@ object CloudGroupSyncRepository {
                             toJoin.map { ref ->
                                 async {
                                     val ok = runCatching { cloudBridge.join(ref) }.getOrDefault(false)
-                                    if (ok) cloudJoinedGids.add(ref.groupId)
+                                    if (ok) {
+                                        cloudJoinedGids.add(ref.groupId)
+                                        if (ref.groupId in cloudInviteGids) {
+                                            runCatching { cloudBridge.deleteInvite(normPhonePre, ref.groupId) }
+                                        }
+                                    }
                                 }
                             }.awaitAll()
                         }
@@ -3072,6 +3169,63 @@ object CloudGroupSyncRepository {
             }
         }
 
+        var joined = 0
+        var pending = 0
+        val aggregatedPresence = mutableMapOf<String, Long>()
+        if (normPhone.length == 10) {
+            aggregatedPresence[normPhone] = System.currentTimeMillis()
+        }
+
+        // rc30: Firebase first. Trips found there (restored or invited) are written to this phone
+        // before the slower ntfy index is even fetched.
+        var cloudRestored = 0
+        var cloudInvited = 0
+        val syncedCloudGids = HashSet<String>()
+        val cloudCandidateGids = synchronized(cloudJoinedGids) { cloudJoinedGids.toList() }
+        for (cloudGid in cloudCandidateGids) {
+            if (dao.getGroupById(cloudGid) != null) continue
+            if (normPhone.length == 10 && isPhoneRemovedFromGroup(ctx, cloudGid, normPhone)) {
+                runCatching { cloudBridge?.leave(cloudGid) }
+                dao.deleteGroupCascade(cloudGid)
+                continue
+            }
+
+            val syncedDoc = runCatching {
+                syncGroupWithCloudInternal(
+                    context = ctx,
+                    dao = dao,
+                    groupId = cloudGid,
+                    localUserPhone10 = normPhone,
+                    localUserName = localName,
+                    additionalTombstones = emptyMap(),
+                    additionalDeletedMemberIds = emptyMap(),
+                    additionalRemovedMemberPhones = emptyMap(),
+                    additionalDeletedSettlementIds = emptyMap(),
+                    forceIndexPush = false,
+                    isLocalMutation = false
+                )
+            }.getOrNull() ?: continue
+
+            syncedDoc.memberPresenceByPhone.forEach { (p, ts) ->
+                val normP = PhoneIdentityValidator.normalizeIndianPhone10(p)
+                if (normP.length == 10) {
+                    aggregatedPresence[normP] = max(aggregatedPresence[normP] ?: 0L, ts)
+                }
+            }
+            syncedCloudGids.add(cloudGid)
+            if (cloudGid in cloudInviteGids) {
+                cloudInvited++
+                val myStatus = syncedDoc.members.firstOrNull {
+                    normPhone.length == 10 &&
+                        PhoneIdentityValidator.extractMemberPhone10(it.userPhone, it.upiId) == normPhone
+                }?.inviteStatus.orEmpty()
+                if (myStatus.equals("PENDING", ignoreCase = true)) pending++ else joined++
+                continue
+            }
+            joined++
+            cloudRestored++
+        }
+
         val uniqueEntries = if (normPhone.length == 10) {
             val topic = "splitmate_v2_idx_$normPhone"
             val messages = fetchAllNtfyMessages(topic)
@@ -3080,13 +3234,6 @@ object CloudGroupSyncRepository {
                 .mapNotNull { (_, list) -> list.maxByOrNull { item -> item.updatedAtEpochMs } }
         } else {
             emptyList()
-        }
-
-        var joined = 0
-        var pending = 0
-        val aggregatedPresence = mutableMapOf<String, Long>()
-        if (normPhone.length == 10) {
-            aggregatedPresence[normPhone] = System.currentTimeMillis()
         }
 
         for (entry in uniqueEntries) {
@@ -3104,6 +3251,8 @@ object CloudGroupSyncRepository {
                 dao.deleteGroupCascade(entry.groupId)
                 continue
             }
+            // Already restored from Firebase above.
+            if (entry.groupId in syncedCloudGids) continue
 
             val syncedDoc = runCatching {
                 syncGroupWithCloudInternal(
@@ -3138,47 +3287,6 @@ object CloudGroupSyncRepository {
                     "PENDING" -> pending++
                 }
             }
-        }
-
-        // Restore any newly discovered Firebase trips not handled by ntfy index entries
-        var cloudRestored = 0
-        val syncedCloudGids = HashSet<String>()
-        val handledEntryGids = uniqueEntries.mapTo(HashSet()) { it.groupId }
-        val cloudCandidateGids = synchronized(cloudJoinedGids) { cloudJoinedGids.toList() }
-        for (cloudGid in cloudCandidateGids) {
-            if (cloudGid in handledEntryGids) continue
-            if (dao.getGroupById(cloudGid) != null) continue
-            if (normPhone.length == 10 && isPhoneRemovedFromGroup(ctx, cloudGid, normPhone)) {
-                runCatching { cloudBridge?.leave(cloudGid) }
-                dao.deleteGroupCascade(cloudGid)
-                continue
-            }
-
-            val syncedDoc = runCatching {
-                syncGroupWithCloudInternal(
-                    context = ctx,
-                    dao = dao,
-                    groupId = cloudGid,
-                    localUserPhone10 = normPhone,
-                    localUserName = localName,
-                    additionalTombstones = emptyMap(),
-                    additionalDeletedMemberIds = emptyMap(),
-                    additionalRemovedMemberPhones = emptyMap(),
-                    additionalDeletedSettlementIds = emptyMap(),
-                    forceIndexPush = false,
-                    isLocalMutation = false
-                )
-            }.getOrNull() ?: continue
-
-            syncedDoc.memberPresenceByPhone.forEach { (p, ts) ->
-                val normP = PhoneIdentityValidator.normalizeIndianPhone10(p)
-                if (normP.length == 10) {
-                    aggregatedPresence[normP] = max(aggregatedPresence[normP] ?: 0L, ts)
-                }
-            }
-            syncedCloudGids.add(cloudGid)
-            joined++
-            cloudRestored++
         }
 
         // Also sync any existing local non-seed groups (including groups joined via 6-char Join Code even if phone index had not arrived yet)
@@ -3219,7 +3327,8 @@ object CloudGroupSyncRepository {
                 restoredJoinedGroupsCount = joined,
                 discoveredPendingInvitesCount = pending,
                 memberPresenceByPhone = aggregatedPresence,
-                cloudRestoredGroupsCount = cloudRestored
+                cloudRestoredGroupsCount = cloudRestored,
+                cloudInvitedGroupsCount = cloudInvited
             )
         }
     }

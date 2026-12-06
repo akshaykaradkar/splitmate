@@ -40,6 +40,9 @@ class FirestoreLedgerGateway(
     companion object {
         private val COLLECTIONS = listOf("members", "expenses", "settlements", "extras")
         private val JOIN_CODE_REGEX = Regex("^[2-9A-HJ-NP-Z]{6}$")
+        private val PHONE_REGEX = Regex("^[0-9]{10}$")
+        private const val CLAIM_PREFIX = "claim|"
+        private const val INVITE_SENT_PREFIX = "inv|"
         private const val PREFS_NAME = "splitmate_cloud_attach"
         private const val PENDING_LEAVE_PREFIX = "pendingLeave|"
         private const val ATTACH_TIMEOUT_MS = 20_000L
@@ -99,6 +102,26 @@ class FirestoreLedgerGateway(
     private val _status = MutableStateFlow<LiveSyncStatus>(LiveSyncStatus.SignedOut)
     override val status: StateFlow<LiveSyncStatus> = _status.asStateFlow()
 
+    private val _inviteChanges = MutableSharedFlow<Unit>(
+        extraBufferCapacity = 4,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
+    override val inviteChanges: SharedFlow<Unit> = _inviteChanges.asSharedFlow()
+
+    private val _phoneClaim = MutableStateFlow(PhoneClaimState.NONE)
+    override val phoneClaim: StateFlow<PhoneClaimState> = _phoneClaim.asStateFlow()
+
+    /** Guarded by [lock]. */
+    private var claimedPhone: String = ""
+    private var inviteRegistration: ListenerRegistration? = null
+
+    private fun resetClaimLocked() {
+        inviteRegistration?.let { reg -> runCatching { reg.remove() } }
+        inviteRegistration = null
+        claimedPhone = ""
+        _phoneClaim.value = PhoneClaimState.NONE
+    }
+
     private fun pendingLeavesLocked(uid: String): Set<String> =
         prefs.getStringSet("$PENDING_LEAVE_PREFIX$uid", emptySet())?.toHashSet() ?: emptySet()
 
@@ -125,6 +148,7 @@ class FirestoreLedgerGateway(
                 links.values.forEach { detachLocked(it) }
                 links.clear()
                 pinned.clear()
+                resetClaimLocked()
                 lastPendingLeaveRetryAtMs = 0L
                 currentUid = uid
             }
@@ -448,6 +472,190 @@ class FirestoreLedgerGateway(
             removePendingLeave(uid, groupId)
         }
         return succeeded
+    }
+
+    override suspend fun claimPhone(phone10: String): PhoneClaimState {
+        if (!PHONE_REGEX.matches(phone10)) return PhoneClaimState.NONE
+        val uid: String
+        val previousPhone: String
+        synchronized(lock) {
+            uid = currentUid ?: return PhoneClaimState.NONE
+            if (claimedPhone == phone10 && _phoneClaim.value != PhoneClaimState.NONE) {
+                return _phoneClaim.value
+            }
+            previousPhone = prefs.getString("$CLAIM_PREFIX$uid", "").orEmpty()
+        }
+        if (!com.splitmate.app.data.CloudGroupSyncRepository.isInternetAvailable(appContext)) {
+            return PhoneClaimState.NONE
+        }
+
+        // The number changed: release the old claim (only succeeds when this account holds it).
+        if (previousPhone.isNotBlank() && previousPhone != phone10 && PHONE_REGEX.matches(previousPhone)) {
+            try {
+                withTimeoutOrNull(SINGLE_WRITE_TIMEOUT_MS) {
+                    db.collection("phoneClaims").document(previousPhone).delete().awaitFirestore()
+                }
+            } catch (c: CancellationException) {
+                throw c
+            } catch (_: Throwable) {
+                // Best-effort release
+            }
+        }
+
+        val claimDoc = db.collection("phoneClaims").document(phone10)
+        val outcome: PhoneClaimState = try {
+            withTimeoutOrNull(ATTACH_TIMEOUT_MS) {
+                val snap = try {
+                    claimDoc.get(Source.SERVER).awaitFirestore()
+                } catch (e: FirebaseFirestoreException) {
+                    if (e.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+                        return@withTimeoutOrNull PhoneClaimState.TAKEN
+                    }
+                    throw e
+                }
+                if (snap.exists()) {
+                    return@withTimeoutOrNull if (snap.getString("uid") == uid) {
+                        PhoneClaimState.OWNED
+                    } else {
+                        PhoneClaimState.TAKEN
+                    }
+                }
+                try {
+                    claimDoc.set(
+                        mapOf(
+                            "uid" to uid,
+                            "claimedAt" to FieldValue.serverTimestamp()
+                        )
+                    ).awaitFirestore()
+                    PhoneClaimState.OWNED
+                } catch (e: FirebaseFirestoreException) {
+                    // Another account claimed it between the read and the write.
+                    if (e.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+                        PhoneClaimState.TAKEN
+                    } else {
+                        throw e
+                    }
+                }
+            } ?: PhoneClaimState.NONE
+        } catch (c: CancellationException) {
+            throw c
+        } catch (_: Throwable) {
+            PhoneClaimState.NONE
+        }
+
+        synchronized(lock) {
+            if (currentUid != uid) return PhoneClaimState.NONE
+            if (outcome == PhoneClaimState.NONE) return outcome
+            inviteRegistration?.let { reg -> runCatching { reg.remove() } }
+            inviteRegistration = null
+            claimedPhone = phone10
+            _phoneClaim.value = outcome
+            if (outcome == PhoneClaimState.OWNED) {
+                prefs.edit().putString("$CLAIM_PREFIX$uid", phone10).apply()
+                inviteRegistration = db.collection("invites").document(phone10).collection("groups")
+                    .addSnapshotListener { snap, err ->
+                        if (err != null || snap == null || snap.metadata.isFromCache) return@addSnapshotListener
+                        val hasNewInvite = snap.documentChanges.any { it.type != DocumentChange.Type.REMOVED }
+                        if (hasNewInvite) _inviteChanges.tryEmit(Unit)
+                    }
+            }
+        }
+        return outcome
+    }
+
+    override suspend fun fetchInvites(phone10: String): List<CloudGroupRef>? {
+        val pending: Set<String>
+        synchronized(lock) {
+            val uid = currentUid ?: return null
+            if (claimedPhone != phone10 || _phoneClaim.value != PhoneClaimState.OWNED) return null
+            pending = pendingLeavesLocked(uid)
+        }
+        if (!com.splitmate.app.data.CloudGroupSyncRepository.isInternetAvailable(appContext)) return null
+        return try {
+            withTimeoutOrNull(ATTACH_TIMEOUT_MS) {
+                val snap = db.collection("invites").document(phone10).collection("groups")
+                    .get(Source.SERVER)
+                    .awaitFirestore()
+                snap.documents.mapNotNull { doc ->
+                    val gid = doc.id
+                    val code = doc.getString("joinCode6").orEmpty().trim().uppercase()
+                    if (!LedgerRecordCodec.isSafeId(gid) || gid in pending || !JOIN_CODE_REGEX.matches(code)) {
+                        return@mapNotNull null
+                    }
+                    CloudGroupRef(
+                        groupId = gid,
+                        joinCode6 = code,
+                        name = doc.getString("groupName").orEmpty(),
+                        currencyCode = doc.getString("currencyCode").orEmpty().ifBlank { "INR" }
+                    )
+                }
+            }
+        } catch (c: CancellationException) {
+            throw c
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    override suspend fun publishInvite(phone10: String, ref: CloudGroupRef, inviterName: String): Boolean {
+        val gid = ref.groupId
+        val code = ref.joinCode6.trim().uppercase()
+        if (!PHONE_REGEX.matches(phone10) || !JOIN_CODE_REGEX.matches(code) || !LedgerRecordCodec.isSafeId(gid)) {
+            return false
+        }
+        val memoKey: String
+        synchronized(lock) {
+            val uid = currentUid ?: return false
+            if (links[gid]?.listening != true) return false
+            memoKey = "$INVITE_SENT_PREFIX$uid|$gid|$phone10"
+            if (prefs.getString(memoKey, "") == code) return true
+        }
+        if (!com.splitmate.app.data.CloudGroupSyncRepository.isInternetAvailable(appContext)) return false
+        val ok = try {
+            withTimeoutOrNull(SINGLE_WRITE_TIMEOUT_MS) {
+                db.collection("invites").document(phone10).collection("groups").document(gid).set(
+                    mapOf(
+                        "groupName" to ref.name,
+                        "inviterName" to inviterName,
+                        "joinCode6" to code,
+                        "currencyCode" to ref.currencyCode,
+                        "createdAt" to FieldValue.serverTimestamp()
+                    )
+                ).awaitFirestore()
+                true
+            } == true
+        } catch (c: CancellationException) {
+            throw c
+        } catch (_: Throwable) {
+            false
+        }
+        if (ok) prefs.edit().putString(memoKey, code).apply()
+        return ok
+    }
+
+    override suspend fun deleteInvite(phone10: String, groupId: String, onlyIfPublishedHere: Boolean): Boolean {
+        if (!PHONE_REGEX.matches(phone10) || !LedgerRecordCodec.isSafeId(groupId)) return false
+        val memoKey: String
+        synchronized(lock) {
+            val uid = currentUid ?: return false
+            memoKey = "$INVITE_SENT_PREFIX$uid|$groupId|$phone10"
+            if (onlyIfPublishedHere && !prefs.contains(memoKey)) return true
+        }
+        if (!com.splitmate.app.data.CloudGroupSyncRepository.isInternetAvailable(appContext)) return false
+        val ok = try {
+            withTimeoutOrNull(SINGLE_WRITE_TIMEOUT_MS) {
+                db.collection("invites").document(phone10).collection("groups").document(groupId)
+                    .delete()
+                    .awaitFirestore()
+                true
+            } == true
+        } catch (c: CancellationException) {
+            throw c
+        } catch (_: Throwable) {
+            false
+        }
+        if (ok) prefs.edit().remove(memoKey).apply()
+        return ok
     }
 
     private fun maybeBackfillJoinCode(gid: String, rawCode: String) {
