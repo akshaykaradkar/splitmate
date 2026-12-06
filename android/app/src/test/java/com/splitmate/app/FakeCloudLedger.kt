@@ -26,13 +26,20 @@ class FakeCloudServer {
         val joinCode6: String,
         val memberUids: MutableList<String>,
         val organizerUids: MutableList<String>,
-        val closed: Boolean = false
+        val closed: Boolean = false,
+        val leftUids: MutableSet<String> = LinkedHashSet()
     )
 
     private val groups = LinkedHashMap<String, MutableMap<String, CloudRecord>>()
     private val groupDocs = LinkedHashMap<String, FakeGroupDoc>()
     private val joinCodes = LinkedHashMap<String, String>()
     private val phoneClaims = LinkedHashMap<String, String>()
+    private val accountPhones = LinkedHashMap<String, String>()
+
+    /** Mirrors `users/{uid}.phone10`. */
+    fun setAccountPhone(uid: String, phone10: String) = synchronized(this) { accountPhones[uid] = phone10 }
+
+    fun accountPhone(uid: String): String = synchronized(this) { accountPhones[uid].orEmpty() }
     private val invites = LinkedHashMap<String, LinkedHashMap<String, CloudGroupRef>>()
     var inviteWriteCount: Int = 0
         private set
@@ -106,7 +113,8 @@ class FakeCloudServer {
         groupDocs[groupId]?.let {
             it.copy(
                 memberUids = it.memberUids.toMutableList(),
-                organizerUids = it.organizerUids.toMutableList()
+                organizerUids = it.organizerUids.toMutableList(),
+                leftUids = LinkedHashSet(it.leftUids)
             )
         }
     }
@@ -117,7 +125,11 @@ class FakeCloudServer {
 
     fun discoverFor(uid: String): List<CloudGroupRef> = synchronized(this) {
         groupDocs.values
-            .filter { doc -> uid in doc.memberUids && !doc.closed }
+            .filter { doc ->
+                uid in doc.memberUids &&
+                    uid !in doc.leftUids &&
+                    !(doc.closed && doc.memberUids.size <= 1)
+            }
             .map { doc ->
                 CloudGroupRef(
                     groupId = doc.groupId,
@@ -132,9 +144,13 @@ class FakeCloudServer {
         val code = ref.joinCode6.trim().uppercase()
         val existing = groupDocs[ref.groupId]
         if (existing != null) {
-            if (uid in existing.memberUids) return@synchronized true
+            if (uid in existing.memberUids) {
+                existing.leftUids.remove(uid)
+                return@synchronized true
+            }
             if (code == existing.joinCode6) {
                 existing.memberUids.add(uid)
+                existing.leftUids.remove(uid)
                 return@synchronized true
             }
             return@synchronized false
@@ -159,7 +175,7 @@ class FakeCloudServer {
         if (uid !in doc.memberUids) return@synchronized true
         val remaining = doc.memberUids.filter { it != uid }.toMutableList()
         if (remaining.isEmpty()) {
-            groupDocs[groupId] = doc.copy(closed = true)
+            doc.leftUids.add(uid)
             return@synchronized true
         }
         val nextOrgs = doc.organizerUids.filter { it != uid }.ifEmpty { remaining }.toMutableList()
@@ -266,7 +282,14 @@ class FakeCloudLedgerGateway(
         }
         claimedPhone = phone10
         _phoneClaim.value = state
+        server.setAccountPhone(currentUid, phone10)
         return state
+    }
+
+    override suspend fun fetchAccountPhone(): String? {
+        val currentUid = uid ?: return null
+        if (!online) return null
+        return server.accountPhone(currentUid)
     }
 
     override suspend fun fetchInvites(phone10: String): List<CloudGroupRef>? {
@@ -330,7 +353,10 @@ class FakeCloudLedgerGateway(
         return server.findGroupIdByCode(code6)
     }
 
+    var discoverCalls: Int = 0
+
     override suspend fun discoverGroups(): List<CloudGroupRef>? {
+        discoverCalls++
         val currentUid = uid ?: return null
         if (!online) return null
         return server.discoverFor(currentUid).filter { it.groupId !in pendingLeaveGroupIds }

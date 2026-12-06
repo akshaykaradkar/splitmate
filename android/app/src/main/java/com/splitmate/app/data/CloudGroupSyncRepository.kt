@@ -210,7 +210,18 @@ object CloudGroupSyncRepository {
         lastLocalMutationEpochByGroup.clear()
         pendingCloudPushByGroup.clear()
         GroupLedgerExtrasStore.resetForTests()
+        lastCloudDiscoveryAtMs = 0L
+        lastCloudDiscoveryBridge = null
     }
+
+    /** rc31: how often the background sync may ask Firebase for the trip list and invites. */
+    const val CLOUD_DISCOVERY_INTERVAL_MS: Long = 15L * 60L * 1000L
+
+    @Volatile
+    private var lastCloudDiscoveryAtMs: Long = 0L
+
+    @Volatile
+    private var lastCloudDiscoveryBridge: com.splitmate.app.data.cloud.CloudLedgerBridge? = null
 
     fun isPhoneOnlineNow(
         phone10: String,
@@ -2955,19 +2966,23 @@ object CloudGroupSyncRepository {
             // was on the network. Writing back the snapshot copy used to overwrite an edit made in the
             // meantime: a total edited ₹7,950 -> ₹4,950 came back as ₹7,950 while its new split rows
             // (₹825 each) stayed, and an undone settlement could be re-inserted.
-            val currentExpenses = dao.getExpensesForGroup(groupId).associateBy { it.expenseId }
-            syncedExpenses.filter { exp ->
-                val mergedRow = mergedDoc.expenses.find { it.expenseId == exp.expenseId }
-                mergedRow?.syncStatus != "SYNCED" && currentExpenses[exp.expenseId] == mergedRow
-            }.forEach { exp ->
-                runCatching { dao.insertExpense(exp) }
-            }
-            val currentSettlements = dao.getSettlementsForGroup(groupId).associateBy { it.settlementId }
-            syncedSettlements.filter { settle ->
-                val mergedRow = mergedDoc.settlements.find { it.settlementId == settle.settlementId }
-                mergedRow?.syncStatus != "SYNCED" && currentSettlements[settle.settlementId] == mergedRow
-            }.forEach { settle ->
-                runCatching { dao.insertSettlement(settle) }
+            // rc31: the compare and the write happen in one Room transaction, so an edit saved in
+            // between cannot be overwritten by the "synced" copy.
+            dao.runInLedgerTransaction {
+                val currentExpenses = dao.getExpensesForGroup(groupId).associateBy { it.expenseId }
+                syncedExpenses.filter { exp ->
+                    val mergedRow = mergedDoc.expenses.find { it.expenseId == exp.expenseId }
+                    mergedRow?.syncStatus != "SYNCED" && currentExpenses[exp.expenseId] == mergedRow
+                }.forEach { exp ->
+                    runCatching { dao.insertExpense(exp) }
+                }
+                val currentSettlements = dao.getSettlementsForGroup(groupId).associateBy { it.settlementId }
+                syncedSettlements.filter { settle ->
+                    val mergedRow = mergedDoc.settlements.find { it.settlementId == settle.settlementId }
+                    mergedRow?.syncStatus != "SYNCED" && currentSettlements[settle.settlementId] == mergedRow
+                }.forEach { settle ->
+                    runCatching { dao.insertSettlement(settle) }
+                }
             }
         }
 
@@ -3079,7 +3094,13 @@ object CloudGroupSyncRepository {
     suspend fun restoreAndSyncAllForVerifiedPhone(
         context: Context?,
         dao: SplitMateDao,
-        phone10: String
+        phone10: String,
+        /**
+         * rc31: true for sign-in, a manual sync or a new invite. The 45-second background sync
+         * passes false and then asks Firebase for the trip list at most every
+         * [CLOUD_DISCOVERY_INTERVAL_MS] (each ask costs one read per trip).
+         */
+        forceCloudDiscovery: Boolean = false
     ): CloudRestoreSummary {
         val ctxPre = resolveContext(context)
         val localProfilePre = dao.getUserProfile()
@@ -3090,15 +3111,22 @@ object CloudGroupSyncRepository {
         val cloudBridge = cloudLedger
         val cloudJoinedGids = Collections.synchronizedSet(LinkedHashSet<String>())
         val cloudInviteGids = HashSet<String>()
-        if (normPhonePre.length == 10 && cloudBridge != null) {
+        val discoveryNowMs = System.currentTimeMillis()
+        val discoveryDue = forceCloudDiscovery ||
+            lastCloudDiscoveryBridge !== cloudBridge ||
+            (discoveryNowMs - lastCloudDiscoveryAtMs) >= CLOUD_DISCOVERY_INTERVAL_MS
+        if (normPhonePre.length == 10 && cloudBridge != null && discoveryDue) {
+            lastCloudDiscoveryAtMs = discoveryNowMs
+            lastCloudDiscoveryBridge = cloudBridge
             val localGroupIds = dao.getAllGroups().mapTo(HashSet()) { it.groupId }
             val discoveredRefs = runCatching { cloudBridge.discover() }.getOrNull().orEmpty()
             val toJoin = ArrayList<CloudGroupRef>()
             for (ref in discoveredRefs) {
                 if (ref.groupId in localGroupIds) continue
-                if (isPhoneRemovedFromGroup(ctxPre, ref.groupId, normPhonePre)) {
-                    runCatching { cloudBridge.leave(ref.groupId) }
-                } else {
+                // rc31: a trip this phone remembers leaving is only skipped. Calling leave here let
+                // an old phone with a stale "I left" note remove the account from a trip that was
+                // re-joined on another phone. The real leave already ran when the person left.
+                if (!isPhoneRemovedFromGroup(ctxPre, ref.groupId, normPhonePre)) {
                     toJoin.add(ref)
                 }
             }
@@ -3185,8 +3213,6 @@ object CloudGroupSyncRepository {
         for (cloudGid in cloudCandidateGids) {
             if (dao.getGroupById(cloudGid) != null) continue
             if (normPhone.length == 10 && isPhoneRemovedFromGroup(ctx, cloudGid, normPhone)) {
-                runCatching { cloudBridge?.leave(cloudGid) }
-                dao.deleteGroupCascade(cloudGid)
                 continue
             }
 

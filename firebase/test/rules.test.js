@@ -8,6 +8,7 @@ import {
 } from '@firebase/rules-unit-testing';
 import {
   Timestamp,
+  arrayRemove,
   arrayUnion,
   collection,
   deleteDoc,
@@ -631,6 +632,64 @@ describe('SplitMate Firestore rules', () => {
     });
     await assertSucceeds(updateDoc(doc(aliceDb, 'groups', 'g_solo'), {
       closed: true,
+      updatedAt: serverTimestamp()
+    }));
+  });
+
+  it('rc31 leave shapes: arrayRemove leave for member and co-organizer, per-person leftUids mark for a sole member', async () => {
+    await seedGroup({
+      gid: 'g_ar',
+      memberUids: ['alice', 'bob', 'dave'],
+      organizerUids: ['alice', 'bob'],
+      joinCode6: 'AB34CD'
+    });
+    // Non-organizer leaves with arrayRemove on memberUids only.
+    await assertSucceeds(updateDoc(doc(authed('dave'), 'groups', 'g_ar'), {
+      memberUids: arrayRemove('dave'),
+      updatedAt: serverTimestamp()
+    }));
+    // Co-organizer leaves with arrayRemove on both lists.
+    await assertSucceeds(updateDoc(doc(authed('bob'), 'groups', 'g_ar'), {
+      memberUids: arrayRemove('bob'),
+      organizerUids: arrayRemove('bob'),
+      updatedAt: serverTimestamp()
+    }));
+    const after = await getDoc(doc(authed('alice'), 'groups', 'g_ar'));
+    assert.deepEqual(after.data().memberUids, ['alice']);
+    assert.deepEqual(after.data().organizerUids, ['alice']);
+
+    // Last organizer with others remaining: arrayRemove on members, explicit promotion of the rest.
+    await seedGroup({ gid: 'g_ar2', memberUids: ['alice', 'bob'], organizerUids: ['alice'], joinCode6: 'CD56EF' });
+    await assertSucceeds(updateDoc(doc(authed('alice'), 'groups', 'g_ar2'), {
+      memberUids: arrayRemove('alice'),
+      organizerUids: ['bob'],
+      updatedAt: serverTimestamp()
+    }));
+
+    // Sole member cannot leave; they mark themselves as left, and can clear the mark again.
+    await seedGroup({ gid: 'g_ar3', memberUids: ['alice'], organizerUids: ['alice'], joinCode6: 'EF78GH' });
+    await assertFails(updateDoc(doc(authed('alice'), 'groups', 'g_ar3'), {
+      memberUids: arrayRemove('alice'),
+      organizerUids: arrayRemove('alice'),
+      updatedAt: serverTimestamp()
+    }));
+    await assertSucceeds(updateDoc(doc(authed('alice'), 'groups', 'g_ar3'), {
+      leftUids: arrayUnion('alice'),
+      updatedAt: serverTimestamp()
+    }));
+    // A later joiner can still join, and can clear only via a normal member update.
+    await assertSucceeds(updateDoc(doc(authed('bob'), 'groups', 'g_ar3'), {
+      memberUids: arrayUnion('bob'),
+      joinProof: 'EF78GH',
+      updatedAt: serverTimestamp()
+    }));
+    await assertSucceeds(updateDoc(doc(authed('alice'), 'groups', 'g_ar3'), {
+      leftUids: arrayRemove('alice'),
+      updatedAt: serverTimestamp()
+    }));
+    // A non-member cannot touch the mark.
+    await assertFails(updateDoc(doc(authed('charlie'), 'groups', 'g_ar3'), {
+      leftUids: arrayUnion('alice'),
       updatedAt: serverTimestamp()
     }));
   });

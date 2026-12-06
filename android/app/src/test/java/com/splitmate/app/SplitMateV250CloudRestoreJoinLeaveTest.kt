@@ -257,7 +257,7 @@ class SplitMateV250CloudRestoreJoinLeaveTest {
     }
 
     @Test
-    fun `RJ_03 locally tombstoned removed trip is not restored and cloud leave is called`() = runBlocking {
+    fun `RJ_03 a trip this phone remembers leaving is not restored and is not left again from the restore path`() = runBlocking {
         seedTripOnServer(
             groupId = "grp_removed",
             groupName = "Removed Trip",
@@ -281,8 +281,10 @@ class SplitMateV250CloudRestoreJoinLeaveTest {
 
         assertEquals(0, summary.cloudRestoredGroupsCount)
         assertNull(dao.getGroupById("grp_removed"))
-        assertTrue("grp_removed" in gateway.leaveGroupCalls)
-        assertEquals(listOf("uid_a"), server.groupDoc("grp_removed")?.memberUids)
+        // rc31 (bug hunt finding 3): a stale "I left" note on an old phone must not remove the
+        // account from a trip that was re-joined on another phone.
+        assertTrue(gateway.leaveGroupCalls.isEmpty(), "Restore must not call leave: ${gateway.leaveGroupCalls}")
+        assertEquals(listOf("uid_a", "uid_b"), server.groupDoc("grp_removed")?.memberUids)
     }
 
     @Test
@@ -349,7 +351,7 @@ class SplitMateV250CloudRestoreJoinLeaveTest {
     }
 
     @Test
-    fun `RJ_06 leave removes non-organizer, promotes remaining when sole organizer leaves, and closes solo trip`() =
+    fun `RJ_06 leave removes non-organizer, promotes remaining when sole organizer leaves, and marks a solo trip as left`() =
         runBlocking {
             // 1. Non-organizer leaves
             server.seedGroupDoc(
@@ -379,7 +381,7 @@ class SplitMateV250CloudRestoreJoinLeaveTest {
             assertEquals(listOf("uid_b", "uid_c"), doc2.organizerUids)
             assertFalse(doc2.closed)
 
-            // 3. Sole member leaves -> marked closed = true
+            // 3. Sole member leaves -> marked as left by that person only (not closed for everyone)
             server.seedGroupDoc(
                 groupId = "grp_l3",
                 joinCode6 = "WX45YZ",
@@ -389,7 +391,19 @@ class SplitMateV250CloudRestoreJoinLeaveTest {
             gateway.uid = "uid_a"
             assertTrue(gateway.leaveGroup("grp_l3"))
             val doc3 = server.groupDoc("grp_l3")!!
-            assertTrue(doc3.closed)
+            assertTrue("uid_a" in doc3.leftUids)
+            assertFalse(doc3.closed)
+            assertTrue(gateway.discoverGroups().orEmpty().none { it.groupId == "grp_l3" }, "The leaver must not get it back")
+
+            // 4. Someone else joins that trip later: they can find and restore it; the leaver still cannot.
+            val joiner = FakeCloudLedgerGateway(server, uid = "uid_z")
+            assertTrue(joiner.joinGroup(CloudGroupRef("grp_l3", "WX45YZ", "", "")))
+            assertTrue(joiner.discoverGroups().orEmpty().any { it.groupId == "grp_l3" })
+            assertTrue(gateway.discoverGroups().orEmpty().none { it.groupId == "grp_l3" })
+
+            // 5. The leaver joining again with the code clears their own "left" mark.
+            assertTrue(gateway.joinGroup(CloudGroupRef("grp_l3", "WX45YZ", "", "")))
+            assertTrue(gateway.discoverGroups().orEmpty().any { it.groupId == "grp_l3" })
         }
 
     @Test
@@ -610,4 +624,182 @@ class SplitMateV250CloudRestoreJoinLeaveTest {
             assertTrue(afterSecondSync.none { it.startsWith("POST") }, "Passive sync must not re-announce: $afterSecondSync")
             assertEquals(1, afterSecondSync.count { it.startsWith("GET") && groupTopic in it })
         }
+
+    @Test
+    fun `RJ_12 the background sync asks Firebase for the trip list once and then waits, a forced sync asks again`() =
+        runBlocking {
+            seedTripOnServer(
+                groupId = "grp_throttle",
+                groupName = "Kochi",
+                joinCode6 = "HJ23KM",
+                memberUids = listOf("uid_a", "uid_b")
+            )
+            gateway.uid = "uid_b"
+            CloudGroupSyncRepository.cloudLedger = CloudLedgerBridge(gateway)
+            val dao = newDb()
+
+            CloudGroupSyncRepository.restoreAndSyncAllForVerifiedPhone(context = context, dao = dao, phone10 = phoneB)
+            assertEquals(1, gateway.discoverCalls)
+            assertNotNull(dao.getGroupById("grp_throttle"))
+
+            repeat(3) {
+                CloudGroupSyncRepository.restoreAndSyncAllForVerifiedPhone(context = context, dao = dao, phone10 = phoneB)
+            }
+            assertEquals(1, gateway.discoverCalls, "Background syncs inside the interval must not query again")
+
+            CloudGroupSyncRepository.restoreAndSyncAllForVerifiedPhone(
+                context = context,
+                dao = dao,
+                phone10 = phoneB,
+                forceCloudDiscovery = true
+            )
+            assertEquals(2, gateway.discoverCalls, "Sign-in, manual sync and new invites force a query")
+        }
+
+    @Test
+    fun `RJ_13 removing a person also retires a second member record with the same phone number, but a merged duplicate is left alone`() =
+        runBlocking {
+            val gid = "grp_dup_member"
+            val phoneC = "9876543212"
+            server.seedGroupDoc(gid, joinCode6 = "KM45NP", memberUids = listOf("uid_a"))
+            gateway.uid = "uid_a"
+            val bridge = CloudLedgerBridge(gateway)
+            val group = ExpenseGroupEntity(gid, "Pune", "INR", "Terrain", false, 1000L)
+            fun member(id: String, name: String, phone: String) =
+                GroupMemberEntity(id, gid, name, name, isCurrentUser = false, upiId = "$phone@upi", userPhone = phone)
+
+            // Firestore holds Bob twice (two member ids, one phone) and Chitra twice.
+            val before = CloudGroupLedgerDocument(
+                group = group,
+                members = listOf(
+                    member("m_a", "Alice", phoneA),
+                    member("m_b", "Bob", phoneB),
+                    member("m_b_other", "Bob", phoneB),
+                    member("m_c", "Chitra", phoneC),
+                    member("m_c_other", "Chitra", phoneC)
+                ),
+                expenses = emptyList(),
+                splits = emptyList(),
+                settlements = emptyList(),
+                updatedAtEpochMs = 3000L,
+                // A real merged trip always carries its organizer's number.
+                organizerPhone10 = phoneA,
+                joinCode6 = "KM45NP"
+            )
+            server.write(gid, LedgerRecordCodec.split(before).records.values.toList())
+
+            // Alice removes Bob (one id + his phone). Chitra's two ids were only merged into one.
+            val after = before.copy(
+                members = listOf(member("m_a", "Alice", phoneA), member("m_c", "Chitra", phoneC)),
+                deletedMemberIds = mapOf("m_b" to 5000L),
+                removedMemberPhones = mapOf(phoneB to 5000L),
+                updatedAtEpochMs = 5000L
+            )
+            assertEquals(true, bridge.push(gid, bridge.snapshot(gid), after))
+
+            assertEquals(true, server.records(gid)["members/m_b"]?.fields?.get("deleted"))
+            assertEquals(true, server.records(gid)["members/m_b_other"]?.fields?.get("deleted"))
+            assertEquals(false, server.records(gid)["members/m_c_other"]?.fields?.get("deleted"), "A merged duplicate must not be retired")
+
+            val serverCopy = LedgerRecordCodec.join(gid, server.records(gid))!!
+            assertTrue(serverCopy.members.none { it.userPhone == phoneB }, "No live record may bring Bob back")
+
+            // Nothing is rewritten on the next sync.
+            server.resetWriteCount()
+            val recordsBefore = server.records(gid)
+            assertEquals(true, bridge.push(gid, bridge.snapshot(gid), after))
+            val rewritten = server.records(gid).filter { (path, rec) -> recordsBefore[path] !== rec }.keys
+            assertEquals(0, server.writeCount, "Rewritten on the second sync: $rewritten")
+        }
+
+    @Test
+    fun `RJ_14 a phone set up without a number takes it from the Google account and then restores the trips`() {
+        Dispatchers.setMain(testDispatcher)
+        try {
+            runTest(testDispatcher) {
+                seedTripOnServer(
+                    groupId = "grp_acct_phone",
+                    groupName = "Munnar",
+                    joinCode6 = "NP67QR",
+                    memberUids = listOf("uid_a", "uid_b")
+                )
+                server.setAccountPhone("uid_b", phoneB)
+                val dao = newDb()
+                dao.upsertUserProfile(
+                    UserProfileEntity(
+                        name = "Bob",
+                        avatarSeed = "Bob|Neutral|open-peeps|Buckwheat",
+                        countryName = "India",
+                        currencyCode = "INR",
+                        currencySymbol = "₹",
+                        upiId = "",
+                        userPhone = ""
+                    )
+                )
+                val auth = FakeAuth(null)
+                val vm = SplitMateViewModel(
+                    dao = dao,
+                    ioDispatcher = testDispatcher,
+                    appContext = context,
+                    authGateway = auth,
+                    cloudLedgerGateway = gateway
+                )
+                advanceUntilIdle()
+
+                auth.emit(AccountSession("uid_b", "Bob", "bob@example.com"))
+                awaitUntil("The trip must come back once the number is taken from the account") {
+                    vm.uiState.value.groups.any { it.groupId == "grp_acct_phone" }
+                }
+                assertEquals(phoneB, dao.getUserProfile()?.userPhone)
+                assertTrue(dao.getMembersForGroup("grp_acct_phone").any { it.userPhone == phoneB && it.isCurrentUser })
+            }
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun `RJ_15 with no number on the phone or on the Google account nothing is restored and the app says what to do`() {
+        Dispatchers.setMain(testDispatcher)
+        try {
+            runTest(testDispatcher) {
+                seedTripOnServer(
+                    groupId = "grp_no_phone",
+                    groupName = "Ooty",
+                    joinCode6 = "QR89ST",
+                    memberUids = listOf("uid_a", "uid_b")
+                )
+                val dao = newDb()
+                dao.upsertUserProfile(
+                    UserProfileEntity(
+                        name = "Bob",
+                        avatarSeed = "Bob|Neutral|open-peeps|Buckwheat",
+                        countryName = "India",
+                        currencyCode = "INR",
+                        currencySymbol = "₹",
+                        upiId = "",
+                        userPhone = ""
+                    )
+                )
+                val auth = FakeAuth(null)
+                val vm = SplitMateViewModel(
+                    dao = dao,
+                    ioDispatcher = testDispatcher,
+                    appContext = context,
+                    authGateway = auth,
+                    cloudLedgerGateway = gateway
+                )
+                advanceUntilIdle()
+
+                auth.emit(AccountSession("uid_b", "Bob", "bob@example.com"))
+                awaitUntil("The app must explain that a phone number is needed") {
+                    vm.uiState.value.statusBannerMessage == "Add your phone number in Settings to bring back your trips"
+                }
+                assertTrue(vm.uiState.value.groups.none { it.groupId == "grp_no_phone" })
+                assertEquals("", dao.getUserProfile()?.userPhone)
+            }
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
 }

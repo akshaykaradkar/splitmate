@@ -67,4 +67,11 @@ interface CloudLedgerGateway {
      * (used for members seen as removed on a passive sync).
      */
     suspend fun deleteInvite(phone10: String, groupId: String, onlyIfPublishedHere: Boolean = false): Boolean
+
+    /**
+     * The phone number this Google account last used in the app (saved in `users/{uid}` whenever
+     * the number is claimed). "" when none is saved; null when it could not be read (offline,
+     * signed out). Lets a new phone that was set up without a number still restore its trips.
+     */
+    suspend fun fetchAccountPhone(): String?
 }

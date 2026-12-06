@@ -120,7 +120,9 @@ data class SplitMateUiState(
     val prefillExpenseTitle: String? = null,
     val account: com.splitmate.app.ui.account.AccountUiState = com.splitmate.app.ui.account.AccountUiState.SignedOut,
     val accountSignInAvailable: Boolean = false,
-    val liveSyncLine: String? = null
+    val liveSyncLine: String? = null,
+    /** True right after the person finished first-time setup (not when a saved profile loads). */
+    val justFinishedSetup: Boolean = false
 ) {
     val activeExpressiveTheme: SplitMateThemeMode
         get() = activeThemeMode
@@ -616,8 +618,11 @@ class SplitMateViewModel(
                         if (d != null) {
                             viewModelScope.launch(ioDispatcher) {
                                 pushCloudLedgerGroupsNow()
+                                if (resolveEffectiveUserPhone10(d).length != 10) {
+                                    adoptAccountPhoneIfMissing(d, bridge)
+                                }
                                 if (resolveEffectiveUserPhone10(d).length == 10) {
-                                    syncAllGroupsWithCloud(context = appContext, silent = true)
+                                    syncAllGroupsWithCloud(context = appContext, silent = true, forceCloudDiscovery = true)
                                 }
                             }
                         }
@@ -631,12 +636,15 @@ class SplitMateViewModel(
                     inviteSyncJob?.cancel()
                     inviteSyncJob = viewModelScope.launch {
                         delay(400L)
-                        syncAllGroupsWithCloud(context = appContext, silent = true)
+                        syncAllGroupsWithCloud(context = appContext, silent = true, forceCloudDiscovery = true)
                     }
                 }
             }
             viewModelScope.launch {
                 cloudLedgerGateway.remoteChanges.collect { gid ->
+                    // rc31: only trips that are on this phone. A trip still being restored, or one
+                    // just left, is handled by the restore / leave code, not re-imported from here.
+                    if (_uiState.value.groups.none { it.groupId == gid }) return@collect
                     cloudSyncJobs[gid]?.cancel()
                     cloudSyncJobs[gid] = viewModelScope.launch {
                         delay(400L)
@@ -662,6 +670,33 @@ class SplitMateViewModel(
                 }
             }
         }
+    }
+
+    /**
+     * rc31 (bug hunt finding 5): this phone was set up without a number, so the app cannot tell
+     * which trip member is the user and restores nothing. The Google account remembers the number
+     * used before; take it from there. If the account has none, say what to do.
+     */
+    private suspend fun adoptAccountPhoneIfMissing(
+        d: SplitMateDao,
+        bridge: com.splitmate.app.data.cloud.CloudLedgerBridge
+    ) {
+        val profile = d.getUserProfile() ?: return
+        val accountPhone = runCatching { bridge.fetchAccountPhone() }.getOrNull() ?: return
+        if (accountPhone.length == 10) {
+            d.upsertUserProfile(profile.copy(userPhone = accountPhone, isPhoneVerified = true))
+            _uiState.update { it.copy(userPhone = accountPhone, isPhoneVerified = true) }
+        } else {
+            _uiState.update {
+                it.copy(statusBannerMessage = "Add your phone number in Settings to bring back your trips")
+            }
+        }
+    }
+
+    /** rc31: stop this ViewModel's Firestore listeners when it is destroyed. */
+    override fun onCleared() {
+        runCatching { cloudLedgerGateway?.setGroups(null, emptyList()) }
+        super.onCleared()
     }
 
     private suspend fun pushCloudLedgerGroupsNow() {
@@ -701,6 +736,11 @@ class SplitMateViewModel(
         viewModelScope.launch(ioDispatcher) {
             pushCloudLedgerGroupsNow()
         }
+    }
+
+    /** The post-setup screen has been shown (or skipped); later profile loads go straight to Home. */
+    fun consumeJustFinishedSetup() {
+        _uiState.update { if (it.justFinishedSetup) it.copy(justFinishedSetup = false) else it }
     }
 
     fun signInWithGoogle(activityContext: android.content.Context) {
@@ -1157,6 +1197,7 @@ class SplitMateViewModel(
 
             state.copy(
                 hasRegisteredProfile = true,
+                justFinishedSetup = true,
                 currentUserName = PersonNames.display(cleanName),
                 currentUserSeed = cleanSeed,
                 currentUserCountry = countryName,
@@ -2338,6 +2379,7 @@ class SplitMateViewModel(
                     }
                     curr.copy(
                         hasRegisteredProfile = true,
+                        justFinishedSetup = true,
                         currentUserName = PersonNames.display(resolvedName),
                         currentUserSeed = updatedSeed,
                         userUpiId = resolvedUpi,
@@ -2428,6 +2470,7 @@ class SplitMateViewModel(
             updatedCurrentUserMembers = updatedMembers.filter { isTrueDeviceOwnerMember(it, phone10, state.userPhone) }
             state.copy(
                 hasRegisteredProfile = true,
+                justFinishedSetup = true,
                 currentUserName = PersonNames.display(cleanName),
                 currentUserSeed = updatedSeed,
                 userUpiId = cleanUpi,
@@ -2658,7 +2701,9 @@ class SplitMateViewModel(
 
     fun syncAllGroupsWithCloud(
         context: android.content.Context? = null,
-        silent: Boolean = false
+        silent: Boolean = false,
+        /** Ask Firebase for the trip list and invites now (a manual sync always does). */
+        forceCloudDiscovery: Boolean = !silent
     ) {
         val d = dao ?: return
         val state = _uiState.value
@@ -2679,7 +2724,8 @@ class SplitMateViewModel(
                 val summary = com.splitmate.app.data.CloudGroupSyncRepository.restoreAndSyncAllForVerifiedPhone(
                     context = context,
                     dao = d,
-                    phone10 = phone10
+                    phone10 = phone10,
+                    forceCloudDiscovery = forceCloudDiscovery
                 )
                 val postGroups = d.getAllGroups()
                 val newlyDiscoveredCount = postGroups.count { !previousGroupIds.contains(it.groupId) }

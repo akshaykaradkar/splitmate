@@ -41,6 +41,36 @@ class CloudLedgerBridge(
 
     suspend fun claimPhone(phone10: String): PhoneClaimState = gateway.claimPhone(phone10)
 
+    suspend fun fetchAccountPhone(): String? = gateway.fetchAccountPhone()
+
+    /**
+     * rc31 (bug hunt finding 6): member records still alive in Firestore for someone who has been
+     * removed. A person can exist under two member ids for one phone number; removing them covers
+     * one id plus the number, and the other record used to stay alive and bring them back on the
+     * next sync. Only explicitly removed people are covered, never a duplicate that was merely
+     * merged into another id (two phones may keep different ids for the same person).
+     */
+    internal fun staleRemovedMemberWrites(base: Snapshot, merged: CloudGroupLedgerDocument): List<CloudRecord> {
+        val baseMembers = base.doc?.members.orEmpty()
+        if (baseMembers.isEmpty()) return emptyList()
+        if (merged.deletedMemberIds.isEmpty() && merged.removedMemberPhones.isEmpty()) return emptyList()
+        val mergedIds = merged.members.mapTo(HashSet()) { it.memberId }
+        val removedPhones = merged.removedMemberPhones.keys
+            .map { com.splitmate.app.data.PhoneIdentityValidator.normalizeIndianPhone10(it) }
+            .filterTo(HashSet()) { it.length == 10 }
+        return baseMembers.filter { m ->
+            m.memberId !in mergedIds && LedgerRecordCodec.isSafeId(m.memberId) && (
+                m.memberId in merged.deletedMemberIds ||
+                    com.splitmate.app.data.PhoneIdentityValidator.extractMemberPhone10(m.userPhone, m.upiId) in removedPhones
+                )
+        }.map { m ->
+            CloudRecord(
+                path = "members/${m.memberId}",
+                fields = mapOf("j" to "", "name" to m.name, "deleted" to true)
+            )
+        }
+    }
+
     suspend fun fetchInvites(phone10: String): List<CloudGroupRef>? = gateway.fetchInvites(phone10)
 
     suspend fun deleteInvite(phone10: String, groupId: String, onlyIfPublishedHere: Boolean = false): Boolean =
@@ -101,7 +131,7 @@ class CloudLedgerBridge(
     ): Boolean? {
         if (base == null) return null
         val mergedSplit = LedgerRecordCodec.split(merged)
-        val rawDiff = LedgerRecordCodec.diff(base.split, mergedSplit)
+        val rawDiff = LedgerRecordCodec.diff(base.split, mergedSplit) + staleRemovedMemberWrites(base, merged)
         if (rawDiff.isEmpty()) {
             recordFailedWrites(groupId, 0)
             return true

@@ -52,6 +52,8 @@ class FirestoreLedgerGateway(
         private const val JOIN_POLL_INTERVAL_MS = 200L
         private const val BATCH_TIMEOUT_MS = 15_000L
         private const val SINGLE_WRITE_TIMEOUT_MS = 10_000L
+        private const val FALLBACK_BUDGET_MS = 20_000L
+        private const val ACCOUNT_PHONE_PREFIX = "acctPhone|"
         private const val BATCH_CHUNK_SIZE = 400
     }
 
@@ -62,6 +64,9 @@ class FirestoreLedgerGateway(
         val mirrors: Map<String, ConcurrentHashMap<String, Map<String, Any?>>> =
             COLLECTIONS.associateWith { ConcurrentHashMap() }
         val confirmed = ConcurrentHashMap<String, Boolean>()
+
+        /** Collections that still hold local writes the server has not acknowledged. */
+        val pendingWrites = ConcurrentHashMap<String, Boolean>()
         val registrations = mutableListOf<ListenerRegistration>()
 
         @Volatile
@@ -226,6 +231,10 @@ class FirestoreLedgerGateway(
     override fun confirmedRecords(groupId: String): Map<String, CloudRecord>? {
         val link = synchronized(lock) { links[groupId] } ?: return null
         if (!link.listening || !COLLECTIONS.all { link.confirmed[it] == true }) return null
+        // rc31: a write the server has not acknowledged yet is in the local mirror already. Reading
+        // it as the server copy made the next sync see "nothing to upload" and mark rows as synced
+        // before the server had accepted them.
+        if (COLLECTIONS.any { link.pendingWrites[it] == true }) return null
 
         val out = LinkedHashMap<String, CloudRecord>()
         for (col in COLLECTIONS) {
@@ -268,11 +277,20 @@ class FirestoreLedgerGateway(
             if (commitOutcome == null) {
                 failed.addAll(chunk.map { it.path })
             } else if (commitOutcome.isFailure) {
+                // rc31: one rejected record makes the whole batch fail, so each record is retried on
+                // its own to find it. That retry gets one time budget for the whole chunk; it used
+                // to be 10 s per record, which could hold up every other sync for minutes.
+                val fallbackDeadline = System.currentTimeMillis() + FALLBACK_BUDGET_MS
                 for (record in chunk) {
+                    val remainingMs = fallbackDeadline - System.currentTimeMillis()
+                    if (remainingMs <= 0L) {
+                        failed.add(record.path)
+                        continue
+                    }
                     val col = record.path.substringBefore("/")
                     val docId = record.path.substringAfter("/")
                     val docRef = groupDoc.collection(col).document(docId)
-                    val ok = withTimeoutOrNull(SINGLE_WRITE_TIMEOUT_MS) {
+                    val ok = withTimeoutOrNull(minOf(SINGLE_WRITE_TIMEOUT_MS, remainingMs)) {
                         try {
                             docRef.set(record.fields + ("updatedAt" to FieldValue.serverTimestamp()))
                                 .awaitFirestore()
@@ -325,7 +343,12 @@ class FirestoreLedgerGateway(
                     .get(Source.SERVER)
                     .awaitFirestore()
                 snap.documents.mapNotNull { doc ->
-                    if (doc.getBoolean("closed") == true) return@mapNotNull null
+                    // rc31: "I left" is per person (leftUids). The older trip-wide `closed` flag only
+                    // counts while nobody else has joined, so it can no longer hide a trip from others.
+                    val memberCount = (doc.get("memberUids") as? List<*>)?.size ?: 0
+                    val leftUids = (doc.get("leftUids") as? List<*>)?.filterIsInstance<String>().orEmpty()
+                    if (uid in leftUids) return@mapNotNull null
+                    if (doc.getBoolean("closed") == true && memberCount <= 1) return@mapNotNull null
                     val gid = doc.id
                     if (!LedgerRecordCodec.isSafeId(gid) || gid in pending) return@mapNotNull null
                     CloudGroupRef(
@@ -442,9 +465,11 @@ class FirestoreLedgerGateway(
 
                 val remaining = memberUids.filter { it != uid }
                 if (remaining.isEmpty()) {
+                    // The rules do not let the last member leave, so the trip is marked as left by
+                    // this person only. Anyone who joins later still finds and restores it.
                     groupDoc.update(
                         mapOf(
-                            "closed" to true,
+                            "leftUids" to FieldValue.arrayUnion(uid),
                             "updatedAt" to FieldValue.serverTimestamp()
                         )
                     ).awaitFirestore()
@@ -452,14 +477,19 @@ class FirestoreLedgerGateway(
                     val organizerUids = (snap.get("organizerUids") as? List<*>)
                         ?.filterIsInstance<String>()
                         .orEmpty()
-                    val nextOrganizers = organizerUids.filter { it != uid }.ifEmpty { remaining }
-                    groupDoc.update(
-                        mapOf(
-                            "memberUids" to remaining,
-                            "organizerUids" to nextOrganizers,
-                            "updatedAt" to FieldValue.serverTimestamp()
-                        )
-                    ).awaitFirestore()
+                    val otherOrganizers = organizerUids.filter { it != uid }
+                    // arrayRemove (not a rewritten list) so someone joining at the same moment is kept.
+                    val update = HashMap<String, Any>()
+                    update["memberUids"] = FieldValue.arrayRemove(uid)
+                    update["updatedAt"] = FieldValue.serverTimestamp()
+                    if (uid in organizerUids) {
+                        update["organizerUids"] = if (otherOrganizers.isNotEmpty()) {
+                            FieldValue.arrayRemove(uid)
+                        } else {
+                            remaining
+                        }
+                    }
+                    groupDoc.update(update).awaitFirestore()
                 }
                 true
             } == true
@@ -550,6 +580,7 @@ class FirestoreLedgerGateway(
             inviteRegistration = null
             claimedPhone = phone10
             _phoneClaim.value = outcome
+            saveAccountPhone(uid, phone10)
             if (outcome == PhoneClaimState.OWNED) {
                 prefs.edit().putString("$CLAIM_PREFIX$uid", phone10).apply()
                 inviteRegistration = db.collection("invites").document(phone10).collection("groups")
@@ -561,6 +592,47 @@ class FirestoreLedgerGateway(
             }
         }
         return outcome
+    }
+
+    /** Best-effort: remember the number on the Google account itself (`users/{uid}.phone10`). */
+    private fun saveAccountPhone(uid: String, phone10: String) {
+        val memoKey = "$ACCOUNT_PHONE_PREFIX$uid"
+        if (prefs.getString(memoKey, "") == phone10) return
+        scope.launch {
+            try {
+                val ok = withTimeoutOrNull(SINGLE_WRITE_TIMEOUT_MS) {
+                    db.collection("users").document(uid).set(
+                        mapOf(
+                            "phone10" to phone10,
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        ),
+                        com.google.firebase.firestore.SetOptions.merge()
+                    ).awaitFirestore()
+                    true
+                } == true
+                if (ok) prefs.edit().putString(memoKey, phone10).apply()
+            } catch (c: CancellationException) {
+                throw c
+            } catch (_: Throwable) {
+                // Best-effort
+            }
+        }
+    }
+
+    override suspend fun fetchAccountPhone(): String? {
+        val uid = synchronized(lock) { currentUid } ?: return null
+        if (!com.splitmate.app.data.CloudGroupSyncRepository.isInternetAvailable(appContext)) return null
+        return try {
+            withTimeoutOrNull(ATTACH_TIMEOUT_MS) {
+                val snap = db.collection("users").document(uid).get(Source.SERVER).awaitFirestore()
+                val phone = snap.getString("phone10").orEmpty().trim()
+                if (PHONE_REGEX.matches(phone)) phone else ""
+            }
+        } catch (c: CancellationException) {
+            throw c
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     override suspend fun fetchInvites(phone10: String): List<CloudGroupRef>? {
@@ -656,6 +728,26 @@ class FirestoreLedgerGateway(
         }
         if (ok) prefs.edit().remove(memoKey).apply()
         return ok
+    }
+
+    /** Best-effort: being (back) in a trip removes this person's "I left" mark. */
+    private fun clearLeftMark(gid: String, uid: String) {
+        scope.launch {
+            try {
+                withTimeoutOrNull(SINGLE_WRITE_TIMEOUT_MS) {
+                    db.collection("groups").document(gid).update(
+                        mapOf(
+                            "leftUids" to FieldValue.arrayRemove(uid),
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    ).awaitFirestore()
+                }
+            } catch (c: CancellationException) {
+                throw c
+            } catch (_: Throwable) {
+                // Best-effort
+            }
+        }
     }
 
     private fun maybeBackfillJoinCode(gid: String, rawCode: String) {
@@ -788,6 +880,7 @@ class FirestoreLedgerGateway(
                 true -> {
                     prefs.edit().putBoolean("$uid|$gid", true).apply()
                     maybeBackfillJoinCode(gid, code)
+                    clearLeftMark(gid, uid)
                     startListeningLocked(link, uid)
                 }
                 null -> link.retryAtMs = now + TIMEOUT_BACKOFF_MS
@@ -839,6 +932,7 @@ class FirestoreLedgerGateway(
                     }
                 }
 
+                link.pendingWrites[col] = snap.metadata.hasPendingWrites()
                 val wasConfirmed = link.confirmed.put(col, !snap.metadata.isFromCache) == true
                 val allConfirmed = COLLECTIONS.all { link.confirmed[it] == true }
                 if (allConfirmed && (remoteContentChanged || !wasConfirmed)) {
@@ -862,6 +956,7 @@ class FirestoreLedgerGateway(
         link.registrations.clear()
         link.mirrors.values.forEach { it.clear() }
         link.confirmed.clear()
+        link.pendingWrites.clear()
     }
 
     private fun updateStatusLocked() {

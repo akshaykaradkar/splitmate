@@ -393,7 +393,9 @@ fun SplitMateApp(viewModel: SplitMateViewModel) {
         }
     }
 
-    val startRoute = if (uiState.hasRegisteredProfile) "dashboard" else "onboarding"
+    // rc31: the start destination is fixed once. Recomputing it when the profile was saved rebuilt
+    // the navigation graph and threw away the "One last step" screen the moment it was shown.
+    val startRoute = remember { if (uiState.hasRegisteredProfile) "dashboard" else "onboarding" }
 
     LaunchedEffect(uiState.hasRegisteredProfile) {
         val currentRoute = navController.currentBackStackEntry?.destination?.route
@@ -402,9 +404,15 @@ fun SplitMateApp(viewModel: SplitMateViewModel) {
                 popUpTo(0) { inclusive = true }
             }
         } else if (uiState.hasRegisteredProfile && currentRoute == "onboarding") {
-            navController.navigate(
+            // Only someone who just finished setup sees the Google step; a saved profile that
+            // finished loading goes straight to Home.
+            val target = if (uiState.justFinishedSetup) {
                 routeAfterOnboarding(uiState.accountSignInAvailable, uiState.account)
-            ) {
+            } else {
+                "dashboard"
+            }
+            viewModel.consumeJustFinishedSetup()
+            navController.navigate(target) {
                 popUpTo("onboarding") { inclusive = true }
             }
         }
@@ -420,6 +428,7 @@ fun SplitMateApp(viewModel: SplitMateViewModel) {
                 onCompleteToDashboard = {
                     val currentRoute = navController.currentBackStackEntry?.destination?.route
                     if (currentRoute == "onboarding") {
+                        viewModel.consumeJustFinishedSetup()
                         navController.navigate(
                             routeAfterOnboarding(uiState.accountSignInAvailable, uiState.account)
                         ) {
@@ -3872,6 +3881,18 @@ fun LedgersDashboardScreen(
             activeGroups.filter { it.groupId in joinedGroupIds }
         }
     }
+    // rc31: Home lists the trips still running; trips the organizer wrapped up sit behind "Ended trips".
+    val homeExtrasByGroup by com.splitmate.app.data.GroupLedgerExtrasStore.extrasByGroup.collectAsStateWithLifecycle()
+    val homeTrips = remember(displayedActiveGroups, homeExtrasByGroup) {
+        homeTripSections(
+            groups = displayedActiveGroups,
+            idOf = { it.groupId },
+            isEnded = { gid -> com.splitmate.app.data.GroupLedgerExtrasStore.tripLifecycle(gid)?.isEnded == true }
+        )
+    }
+    var showEndedTrips by rememberSaveable { mutableStateOf(false) }
+    val homeListedGroups = homeTrips.listed(showEndedTrips)
+    val homeEndedGroupIds = remember(homeTrips) { homeTrips.ended.map { it.groupId }.toSet() }
     var upgradePhoneInput by rememberSaveable(uiState.userPhone) { mutableStateOf(uiState.userPhone) }
     var upgradeOtpInput by rememberSaveable { mutableStateOf("") }
     var showUpgradeOtpExpanded by rememberSaveable { mutableStateOf(false) }
@@ -4410,7 +4431,7 @@ fun LedgersDashboardScreen(
                         }
 
                         Text(
-                            text = if (displayedActiveGroups.size == 1) "1 active group" else "Across ${displayedActiveGroups.size} active groups",
+                            text = homeTrips.balanceScopeLabel(),
                             fontFamily = SplitMateTheme.FontRounded,
                             fontSize = 13.sp,
                             letterSpacing = 0.sp,
@@ -4543,7 +4564,7 @@ fun LedgersDashboardScreen(
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Text(
-                                text = "${displayedActiveGroups.size}",
+                                text = "${homeTrips.active.size}",
                                 fontFamily = SplitMateTheme.FontRounded,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Bold,
@@ -4662,13 +4683,13 @@ fun LedgersDashboardScreen(
         }
 
         // 5. Dynamic Group Cards — Official M3 Expressive Segmented List (20dp outer / 4dp inner corners, 2dp SegmentedGap)
-        if (displayedActiveGroups.isNotEmpty()) {
+        if (homeListedGroups.isNotEmpty()) {
             item(key = "active_groups_segmented_list") {
                 Column(
                     modifier = Modifier.fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap)
                 ) {
-                    displayedActiveGroups.forEachIndexed { groupIdx, groupCard ->
+                    homeListedGroups.forEachIndexed { groupIdx, groupCard ->
                         key(groupCard.groupId) {
                             val cardSurfaceColor = when {
                                 groupCard.netBalanceCents > 0L -> SplitMateTheme.SageSurface
@@ -4684,7 +4705,7 @@ fun LedgersDashboardScreen(
                             val groupIcon = resolveGroupCategoryIcon(groupCard.iconName, groupCard.name)
                             val groupIslandShape = segmentedIslandItemShape(
                                 index = groupIdx,
-                                totalCount = displayedActiveGroups.size,
+                                totalCount = homeListedGroups.size,
                                 isSelected = false,
                                 outerCorner = 20.dp,
                                 innerCorner = 4.dp
@@ -4751,7 +4772,11 @@ fun LedgersDashboardScreen(
                                                     )
                                                 )
                                                 Text(
-                                                    text = "Tap to view expenses and balances",
+                                                    text = if (groupCard.groupId in homeEndedGroupIds) {
+                                                        "Ended · tap to view"
+                                                    } else {
+                                                        "Tap to view expenses and balances"
+                                                    },
                                                     fontFamily = SplitMateTheme.FontDisplay,
                                                     fontSize = 12.sp,
                                                     fontWeight = FontWeight.Medium,
@@ -4869,6 +4894,39 @@ fun LedgersDashboardScreen(
                             }
                         }
                     }
+                }
+            }
+        }
+
+        // 5b. rc31: "Ended trips (N)" row. Only shown when the organizer has wrapped up at least one trip.
+        homeTrips.endedToggleLabel(showEndedTrips)?.let { endedLabel ->
+            item(key = "ended_trips_toggle") {
+                TextButton(
+                    onClick = { showEndedTrips = !showEndedTrips },
+                    shapes = ButtonDefaults.shapes(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                ) {
+                    SymbolIcon(
+                        imageVector = Icons.Rounded.Flag,
+                        contentDescription = null,
+                        tint = SplitMateTheme.TextSecondary,
+                        modifier = Modifier.size(ButtonDefaults.IconSize)
+                    )
+                    Spacer(modifier = Modifier.width(ButtonDefaults.IconSpacing))
+                    Text(
+                        text = endedLabel,
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = SplitMateTheme.PrimaryDark,
+                        modifier = Modifier.weight(1f)
+                    )
+                    SymbolIcon(
+                        imageVector = if (showEndedTrips) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
+                        contentDescription = null,
+                        tint = SplitMateTheme.TextSecondary
+                    )
                 }
             }
         }

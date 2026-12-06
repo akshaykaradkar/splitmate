@@ -1783,7 +1783,9 @@ data class GroupCategoryIconOption(
 }
 
 val GroupCategoryIcons: List<GroupCategoryIconOption> = listOf(
-    GroupCategoryIconOption("Flight", "Trip", Icons.Rounded.Flight),
+    // rc31: the default "Trip" option shows luggage, not a plane (a plane read as "this trip is a
+    // flight"). The stored id stays "Flight" so trips created earlier keep working.
+    GroupCategoryIconOption("Flight", "Trip", Icons.Rounded.Luggage),
     GroupCategoryIconOption("Cabin", "Cabin", Icons.Rounded.Cabin),
     GroupCategoryIconOption("Home", "Home", Icons.Rounded.Home),
     GroupCategoryIconOption("Restaurant", "Dining", Icons.Rounded.Restaurant),
@@ -1808,7 +1810,7 @@ fun resolveGroupCategoryIcon(iconName: String, fallbackGroupName: String = ""): 
         fallbackGroupName.contains("Grocer", ignoreCase = true) -> Icons.Rounded.ShoppingCart
         fallbackGroupName.contains("Event", ignoreCase = true) -> Icons.Rounded.Celebration
         fallbackGroupName.contains("Trip", ignoreCase = true) ||
-            fallbackGroupName.contains("Goa", ignoreCase = true) -> Icons.Rounded.Flight
+            fallbackGroupName.contains("Goa", ignoreCase = true) -> Icons.Rounded.Luggage
         else -> Icons.Rounded.Restaurant
     }
 }
