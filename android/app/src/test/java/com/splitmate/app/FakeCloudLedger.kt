@@ -40,6 +40,18 @@ class FakeCloudServer {
     fun setAccountPhone(uid: String, phone10: String) = synchronized(this) { accountPhones[uid] = phone10 }
 
     fun accountPhone(uid: String): String = synchronized(this) { accountPhones[uid].orEmpty() }
+
+    /** Mirrors `users/{uid}.displayName` / `.avatarSeed`. */
+    private val accountNames = LinkedHashMap<String, Pair<String, String>>()
+    var accountProfileWriteCount: Int = 0
+        private set
+
+    fun setAccountName(uid: String, displayName: String, avatarSeed: String) = synchronized(this) {
+        accountNames[uid] = displayName to avatarSeed
+        accountProfileWriteCount++
+    }
+
+    fun accountName(uid: String): Pair<String, String>? = synchronized(this) { accountNames[uid] }
     private val invites = LinkedHashMap<String, LinkedHashMap<String, CloudGroupRef>>()
     var inviteWriteCount: Int = 0
         private set
@@ -310,10 +322,26 @@ class FakeCloudLedgerGateway(
         return out
     }
 
-    override suspend fun fetchAccountPhone(): String? {
+    var accountProfileReads: Int = 0
+
+    override suspend fun fetchAccountProfile(): com.splitmate.app.data.cloud.AccountProfile? {
         val currentUid = uid ?: return null
         if (!online) return null
-        return server.accountPhone(currentUid)
+        accountProfileReads++
+        val saved = server.accountName(currentUid)
+        return com.splitmate.app.data.cloud.AccountProfile(
+            phone10 = server.accountPhone(currentUid),
+            displayName = saved?.first.orEmpty(),
+            avatarSeed = saved?.second.orEmpty()
+        )
+    }
+
+    override suspend fun saveAccountProfile(displayName: String, avatarSeed: String): Boolean {
+        val currentUid = uid ?: return false
+        if (!online || displayName.isBlank()) return false
+        if (server.accountName(currentUid) == (displayName to avatarSeed)) return true
+        server.setAccountName(currentUid, displayName, avatarSeed)
+        return true
     }
 
     override suspend fun fetchInvites(phone10: String): List<CloudGroupRef>? {

@@ -18,6 +18,9 @@ object CloudServices {
             authGateway ?: FirebaseAuthGateway(context.applicationContext).also { authGateway = it }
         }
 
+    /** The Firestore gateway if the app has already created it; never creates one. */
+    fun ledgerIfCreated(): CloudLedgerGateway? = ledgerGateway
+
     fun ledger(context: Context): CloudLedgerGateway =
         ledgerGateway ?: synchronized(this) {
             ledgerGateway ?: FirestoreLedgerGateway(context.applicationContext).also { ledgerGateway = it }

@@ -82,6 +82,14 @@ object TripGuideServices {
         if (groupId.isNotBlank()) _planSyncRequests.tryEmit(groupId)
     }
 
+    /**
+     * rc33: Firebase reported a change for a trip. Asks for a plan merge only when the server holds
+     * a plan this phone has not merged yet, so ordinary expense changes do not cause plan fetches.
+     */
+    fun onCloudLedgerChanged(groupId: String) {
+        if (graph?.planTransport?.hasUnseenCloudPlan(groupId) == true) onPlanTopicChanged(groupId)
+    }
+
     /** True when [topic] is a plan-manifest topic (not a ledger topic). */
     fun isPlanTopic(topic: String?): Boolean = topic?.startsWith(NtfyPlanManifestSync.TOPIC_PREFIX) == true
 
@@ -118,6 +126,13 @@ object TripGuideServices {
         val planSync = NtfyPlanManifestSync(shareStayForGroup = { gid -> store.isShareStay(gid) })
         val environment = AndroidTripGuideEnvironment(appContext, dao)
 
+        // rc33: the plan goes through Firebase as well as the old plan topic.
+        val planTransport = com.splitmate.app.data.guide.sync.CloudPlanSyncTransport(
+            legacy = NtfyPlanSyncTransport(planSync),
+            cloud = { com.splitmate.app.data.cloud.CloudServices.ledgerIfCreated() },
+            shareStayForGroup = { gid -> store.isShareStay(gid) }
+        )
+
         val repository = TripGuideRepository(
             content = WikimediaGuideContentSource(
                 unmetered = { unmeteredSource },
@@ -128,7 +143,7 @@ object TripGuideServices {
             stayResolver = shortLinks,
             geocoder = PlatformFallbackStayGeocoder(appContext, NominatimStayGeocoder(nominatim), flagsNow),
             store = store,
-            planSync = NtfyPlanSyncTransport(planSync),
+            planSync = planTransport,
             flags = ProviderGuideFlagsSource(flagsProvider)
         )
     }

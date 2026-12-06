@@ -5,9 +5,9 @@ All monetary amounts are stored as integer paise (`int` / `Long`). Every write s
 ## Top-level collections
 
 - `users/{uid}`
-  - `displayName`: string
+  - `displayName`: string. rc33: the user's own name, saved after Google sign-in whenever it changes (the placeholder name "You" is never saved). A phone that has no name of its own takes it back from here after sign-in; a name typed on the phone is never replaced.
   - `phone10`: string (10-digit Indian phone number, self-declared). Written whenever the phone claims its number; a new phone that was set up without a number reads it back after Google sign-in so it can tell which trip member is the user.
-  - `avatarSeed`: string
+  - `avatarSeed`: string. rc33: saved and taken back together with `displayName`.
   - `upiId`: string
   - `updatedAt`: server timestamp
 - `phoneClaims/{phone10}`
@@ -96,3 +96,4 @@ Additional Step 4 flows:
   - `extras/meta`: `{ j: <JSON with group, joinCode6, organizerPhone10, deletedMemberIds, removedMemberPhones, organizerRolesByKey, optional customCategories & tripLifecycle, updatedAtEpochMs>, updatedAt }`
   - `extras/flight_<sanitizedPnr>` / `extras/train_<sanitizedPnr>`: `{ k: <pnr>, j: <snapshot JSON>, updatedAt }`
   - `extras/revisions`: `{ j: <JSON array of compact edit history>, updatedAt }` (uploaded alongside expense writes)
+  - `extras/plan` (rc33): `{ j: <shared trip plan JSON, the same compact manifest the old plan topic carries, at most 3,000 bytes>, updatedAt }`. Holds only the latest plan; each phone merges what it reads into its own copy and uploads again when its copy has something the server copy lacks. The stay location is included only when the planner switched sharing on. The money sync ignores this record.

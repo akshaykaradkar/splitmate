@@ -43,6 +43,11 @@ class CloudLedgerBridge(
 
     suspend fun fetchAccountPhone(): String? = gateway.fetchAccountPhone()
 
+    suspend fun fetchAccountProfile(): AccountProfile? = gateway.fetchAccountProfile()
+
+    suspend fun saveAccountProfile(displayName: String, avatarSeed: String): Boolean =
+        gateway.saveAccountProfile(displayName, avatarSeed)
+
     suspend fun fetchChangeStamps(groupIds: List<String>): Map<String, Long>? = gateway.fetchChangeStamps(groupIds)
 
     /**

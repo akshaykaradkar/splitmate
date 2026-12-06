@@ -381,6 +381,30 @@ describe('SplitMate Firestore rules', () => {
     await assertSucceeds(deleteDoc(doc(aliceDb, 'groups/g1/members', 'm_bob')));
   });
 
+  it('rc33 plan and profile: a member can save and read the trip plan, a non-member cannot; the owner can save name and avatar on the account', async () => {
+    await seedGroup({ gid: 'g_plan', memberUids: ['alice', 'bob'], organizerUids: ['alice'] });
+    const bobDb = authed('bob');
+    const charlieDb = authed('charlie');
+    const planRef = doc(bobDb, 'groups/g_plan/extras', 'plan');
+    const plan = { j: '{"v":1,"q":"Q1066187"}', updatedAt: serverTimestamp() };
+
+    await assertFails(setDoc(doc(charlieDb, 'groups/g_plan/extras', 'plan'), plan));
+    await assertSucceeds(setDoc(planRef, plan));
+    await assertSucceeds(setDoc(planRef, { j: '{"v":1,"q":"Q1026937"}', updatedAt: serverTimestamp() }));
+    await assertSucceeds(getDoc(doc(authed('alice'), 'groups/g_plan/extras', 'plan')));
+    await assertFails(getDoc(doc(charlieDb, 'groups/g_plan/extras', 'plan')));
+    await assertFails(setDoc(planRef, { j: '{}', updatedAt: Timestamp.fromMillis(1000) }));
+
+    const bobUser = doc(bobDb, 'users', 'bob');
+    await assertSucceeds(setDoc(bobUser, { phone10: '9876543211', updatedAt: serverTimestamp() }, { merge: true }));
+    await assertSucceeds(setDoc(bobUser, { displayName: 'Bob', avatarSeed: 'Bob|Neutral|open-peeps|Buckwheat', updatedAt: serverTimestamp() }, { merge: true }));
+    const saved = await getDoc(bobUser);
+    assert.strictEqual(saved.data().phone10, '9876543211');
+    assert.strictEqual(saved.data().displayName, 'Bob');
+    await assertFails(getDoc(doc(charlieDb, 'users', 'bob')));
+    await assertFails(setDoc(doc(charlieDb, 'users', 'bob'), { displayName: 'Mallory', updatedAt: serverTimestamp() }, { merge: true }));
+  });
+
   it('extras: member can read, write, and delete; non-member is denied', async () => {
     await seedGroup({ gid: 'g1', memberUids: ['alice', 'bob'], organizerUids: ['alice'] });
     const bobDb = authed('bob');

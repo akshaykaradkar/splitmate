@@ -10,6 +10,7 @@ import com.splitmate.app.data.ExpenseGroupEntity
 import com.splitmate.app.data.ExpenseSplitEntity
 import com.splitmate.app.data.GroupMemberEntity
 import com.splitmate.app.data.SplitMateDao
+import com.splitmate.app.data.cloud.CloudRecord
 import com.splitmate.app.data.SplitMateRoomDatabase
 import com.splitmate.app.data.UserProfileEntity
 import com.splitmate.app.data.cloud.AccountSession
@@ -801,5 +802,115 @@ class SplitMateV250CloudRestoreJoinLeaveTest {
         } finally {
             Dispatchers.resetMain()
         }
+    }
+
+    // ---- rc33: plan record and own profile on the Google account ---------------------------------
+
+    @Test
+    fun `RJ_16 the money sync ignores the plan record and never rewrites or deletes it`() = runTest(testDispatcher) {
+        val doc = sampleLedgerDoc("grp_plan", "Hampi", "PL12AN")
+        val split = LedgerRecordCodec.split(doc)
+        val plan = CloudRecord("extras/plan", mapOf("j" to "{\"v\":1}"))
+        val withPlan = split.records + ("extras/plan" to plan)
+
+        val plain = LedgerRecordCodec.join("grp_plan", split.records)
+        val joined = LedgerRecordCodec.join("grp_plan", withPlan)
+        assertEquals(plain, joined)
+        val rewritten = LedgerRecordCodec.diff(split, LedgerRecordCodec.split(joined!!)).map { it.path }
+        assertTrue("extras/plan" !in rewritten, "Rewritten: $rewritten")
+    }
+
+    private fun profileRow(name: String, phone: String) = UserProfileEntity(
+        name = name,
+        avatarSeed = "$name|Neutral|open-peeps|Buckwheat",
+        countryName = "India",
+        currencyCode = "INR",
+        currencySymbol = "₹",
+        upiId = "",
+        userPhone = phone
+    )
+
+    private fun runProfileTest(block: suspend TestScope.() -> Unit) {
+        Dispatchers.setMain(testDispatcher)
+        try {
+            runTest(testDispatcher) { block() }
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    private fun newVm(dao: SplitMateDao, auth: FakeAuth) = SplitMateViewModel(
+        dao = dao,
+        ioDispatcher = testDispatcher,
+        appContext = context,
+        authGateway = auth,
+        cloudLedgerGateway = gateway
+    )
+
+    @Test
+    fun `RJ_17 the name and avatar typed on this phone are saved on the Google account`() = runProfileTest {
+        val dao = newDb()
+        dao.upsertUserProfile(profileRow("Bob", phoneB))
+        val auth = FakeAuth(null)
+        newVm(dao, auth)
+        advanceUntilIdle()
+        assertEquals(null, server.accountName("uid_b"), "Nothing is saved while signed out")
+
+        auth.emit(AccountSession("uid_b", "Bob", "bob@example.com"))
+        awaitUntil("The name must be saved on the account") { server.accountName("uid_b") != null }
+        assertEquals("Bob" to "Bob|Neutral|open-peeps|Buckwheat", server.accountName("uid_b"))
+        advanceUntilIdle()
+        assertEquals(1, server.accountProfileWriteCount, "Saved once, not on every change of the screen")
+    }
+
+    @Test
+    fun `RJ_18 a phone with no name of its own takes name, avatar and number from the Google account`() = runProfileTest {
+        server.setAccountPhone("uid_b", phoneB)
+        server.setAccountName("uid_b", "Bob K", "Bob K|Feminine|open-peeps|Matcha")
+        val dao = newDb()
+        dao.upsertUserProfile(profileRow(com.splitmate.app.ui.DEFAULT_USER_NAME, ""))
+        val auth = FakeAuth(null)
+        val vm = newVm(dao, auth)
+        advanceUntilIdle()
+
+        auth.emit(AccountSession("uid_b", "Bob", "bob@example.com"))
+        awaitUntil("The name must come back from the account") { vm.uiState.value.currentUserName == "Bob K" }
+        val row = dao.getUserProfile()!!
+        assertEquals("Bob K", row.name)
+        assertEquals("Bob K|Feminine|open-peeps|Matcha", row.avatarSeed)
+        assertEquals(phoneB, row.userPhone)
+    }
+
+    @Test
+    fun `RJ_19 a name typed on this phone is never replaced by the one on the Google account`() = runProfileTest {
+        server.setAccountPhone("uid_b", phoneB)
+        server.setAccountName("uid_b", "Robert", "Robert|Neutral|open-peeps|Buckwheat")
+        val dao = newDb()
+        dao.upsertUserProfile(profileRow("Bobby", phoneB))
+        val auth = FakeAuth(null)
+        val vm = newVm(dao, auth)
+        advanceUntilIdle()
+
+        auth.emit(AccountSession("uid_b", "Bob", "bob@example.com"))
+        awaitUntil("The account must take the name typed here") { server.accountName("uid_b")?.first == "Bobby" }
+        assertEquals("Bobby", dao.getUserProfile()?.name)
+        assertEquals("Bobby", vm.uiState.value.currentUserName)
+        assertEquals(0, gateway.accountProfileReads, "Nothing is missing on this phone, so the account is not read")
+    }
+
+    @Test
+    fun `RJ_20 the placeholder name is never saved on the Google account`() = runProfileTest {
+        val dao = newDb()
+        dao.upsertUserProfile(profileRow(com.splitmate.app.ui.DEFAULT_USER_NAME, phoneB))
+        val auth = FakeAuth(null)
+        newVm(dao, auth)
+        advanceUntilIdle()
+
+        auth.emit(AccountSession("uid_b", "Bob", "bob@example.com"))
+        repeat(5) {
+            advanceUntilIdle()
+            Thread.sleep(20L)
+        }
+        assertEquals(null, server.accountName("uid_b"))
     }
 }

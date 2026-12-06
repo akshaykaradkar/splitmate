@@ -54,6 +54,9 @@ class FirestoreLedgerGateway(
         private const val SINGLE_WRITE_TIMEOUT_MS = 10_000L
         private const val FALLBACK_BUDGET_MS = 20_000L
         private const val ACCOUNT_PHONE_PREFIX = "acctPhone|"
+        private const val ACCOUNT_PROFILE_PREFIX = "acctProfile|"
+        private const val MAX_ACCOUNT_NAME_CHARS = 60
+        private const val MAX_ACCOUNT_SEED_CHARS = 200
         private const val BATCH_CHUNK_SIZE = 400
     }
 
@@ -619,19 +622,53 @@ class FirestoreLedgerGateway(
         }
     }
 
-    override suspend fun fetchAccountPhone(): String? {
+    override suspend fun fetchAccountProfile(): AccountProfile? {
         val uid = synchronized(lock) { currentUid } ?: return null
         if (!com.splitmate.app.data.CloudGroupSyncRepository.isInternetAvailable(appContext)) return null
         return try {
             withTimeoutOrNull(ATTACH_TIMEOUT_MS) {
                 val snap = db.collection("users").document(uid).get(Source.SERVER).awaitFirestore()
                 val phone = snap.getString("phone10").orEmpty().trim()
-                if (PHONE_REGEX.matches(phone)) phone else ""
+                AccountProfile(
+                    phone10 = if (PHONE_REGEX.matches(phone)) phone else "",
+                    displayName = snap.getString("displayName").orEmpty().trim().take(MAX_ACCOUNT_NAME_CHARS),
+                    avatarSeed = snap.getString("avatarSeed").orEmpty().trim().take(MAX_ACCOUNT_SEED_CHARS)
+                )
             }
         } catch (c: CancellationException) {
             throw c
         } catch (_: Throwable) {
             null
+        }
+    }
+
+    override suspend fun saveAccountProfile(displayName: String, avatarSeed: String): Boolean {
+        val uid = synchronized(lock) { currentUid } ?: return false
+        val name = displayName.trim().take(MAX_ACCOUNT_NAME_CHARS)
+        val seed = avatarSeed.trim().take(MAX_ACCOUNT_SEED_CHARS)
+        if (name.isEmpty()) return false
+        val memoKey = "$ACCOUNT_PROFILE_PREFIX$uid"
+        val memo = "$name\n$seed"
+        if (prefs.getString(memoKey, "") == memo) return true
+        if (!com.splitmate.app.data.CloudGroupSyncRepository.isInternetAvailable(appContext)) return false
+        return try {
+            val ok = withTimeoutOrNull(SINGLE_WRITE_TIMEOUT_MS) {
+                db.collection("users").document(uid).set(
+                    mapOf(
+                        "displayName" to name,
+                        "avatarSeed" to seed,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    ),
+                    com.google.firebase.firestore.SetOptions.merge()
+                ).awaitFirestore()
+                true
+            } == true
+            if (ok) prefs.edit().putString(memoKey, memo).apply()
+            ok
+        } catch (c: CancellationException) {
+            throw c
+        } catch (_: Throwable) {
+            false
         }
     }
 

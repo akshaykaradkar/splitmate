@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
@@ -25,6 +26,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.net.URLDecoder
@@ -618,15 +620,28 @@ class SplitMateViewModel(
                         if (d != null) {
                             viewModelScope.launch(ioDispatcher) {
                                 pushCloudLedgerGroupsNow()
-                                if (resolveEffectiveUserPhone10(d).length != 10) {
-                                    adoptAccountPhoneIfMissing(d, bridge)
-                                }
+                                adoptAccountProfileIfMissing(d, bridge)
                                 if (resolveEffectiveUserPhone10(d).length == 10) {
                                     syncAllGroupsWithCloud(context = appContext, silent = true, forceCloudDiscovery = true)
                                 }
                             }
                         }
                     }
+                }
+            }
+            viewModelScope.launch {
+                // rc33: keep the user's own name and avatar on the Google account. The default
+                // name is never uploaded, so a fresh phone cannot wipe what the account remembers.
+                combine(
+                    authGateway.session.map { it?.uid }.distinctUntilChanged(),
+                    _uiState.map { st ->
+                        Triple(st.hasRegisteredProfile, st.currentUserName.trim(), st.currentUserSeed)
+                    }.distinctUntilChanged()
+                ) { u, p -> u to p }.collectLatest { (u, p) ->
+                    val (registered, name, seed) = p
+                    if (u == null || !registered || name.isBlank() || name == DEFAULT_USER_NAME) return@collectLatest
+                    delay(1_500L)
+                    withContext(ioDispatcher) { runCatching { bridge.saveAccountProfile(name, seed) } }
                 }
             }
             viewModelScope.launch {
@@ -645,6 +660,7 @@ class SplitMateViewModel(
                     // rc31: only trips that are on this phone. A trip still being restored, or one
                     // just left, is handled by the restore / leave code, not re-imported from here.
                     if (_uiState.value.groups.none { it.groupId == gid }) return@collect
+                    com.splitmate.app.data.guide.TripGuideServices.onCloudLedgerChanged(gid)
                     cloudSyncJobs[gid]?.cancel()
                     cloudSyncJobs[gid] = viewModelScope.launch {
                         delay(400L)
@@ -677,16 +693,33 @@ class SplitMateViewModel(
      * which trip member is the user and restores nothing. The Google account remembers the number
      * used before; take it from there. If the account has none, say what to do.
      */
-    private suspend fun adoptAccountPhoneIfMissing(
+    private suspend fun adoptAccountProfileIfMissing(
         d: SplitMateDao,
         bridge: com.splitmate.app.data.cloud.CloudLedgerBridge
     ) {
         val profile = d.getUserProfile() ?: return
-        val accountPhone = runCatching { bridge.fetchAccountPhone() }.getOrNull() ?: return
-        if (accountPhone.length == 10) {
-            d.upsertUserProfile(profile.copy(userPhone = accountPhone, isPhoneVerified = true))
-            _uiState.update { it.copy(userPhone = accountPhone, isPhoneVerified = true) }
-        } else {
+        val needsPhone = resolveEffectiveUserPhone10(d).length != 10
+        // rc33: the account also remembers the name and avatar. They are only taken when this
+        // phone has no name of its own; a name the user typed here is never replaced.
+        val needsName = profile.name.isBlank() || profile.name.trim() == DEFAULT_USER_NAME
+        if (!needsPhone && !needsName) return
+        val account = runCatching { bridge.fetchAccountProfile() }.getOrNull() ?: return
+        var updated = profile
+        val adoptPhone = needsPhone && account.phone10.length == 10
+        if (adoptPhone) {
+            updated = updated.copy(userPhone = account.phone10, isPhoneVerified = true)
+        }
+        val accountName = account.displayName.trim()
+        if (needsName && accountName.isNotBlank() && accountName != DEFAULT_USER_NAME) {
+            updated = updated.copy(
+                name = accountName,
+                avatarSeed = account.avatarSeed.ifBlank { profile.avatarSeed }
+            )
+        }
+        if (updated != profile) d.upsertUserProfile(updated)
+        if (adoptPhone) {
+            _uiState.update { it.copy(userPhone = account.phone10, isPhoneVerified = true) }
+        } else if (needsPhone) {
             _uiState.update {
                 it.copy(statusBannerMessage = "Add your phone number in Settings to bring back your trips")
             }

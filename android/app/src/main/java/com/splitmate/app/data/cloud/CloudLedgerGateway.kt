@@ -20,6 +20,11 @@ sealed interface LiveSyncStatus {
 /** Whether this Google account holds the claim on the user's phone number (needed to receive invites). */
 enum class PhoneClaimState { NONE, OWNED, TAKEN }
 
+/**
+ * What the Google account remembers about its owner (`users/{uid}`). Empty strings mean "not saved".
+ */
+data class AccountProfile(val phone10: String, val displayName: String, val avatarSeed: String)
+
 interface CloudLedgerGateway {
     val remoteChanges: SharedFlow<String>
     val status: StateFlow<LiveSyncStatus>
@@ -73,7 +78,19 @@ interface CloudLedgerGateway {
      * the number is claimed). "" when none is saved; null when it could not be read (offline,
      * signed out). Lets a new phone that was set up without a number still restore its trips.
      */
-    suspend fun fetchAccountPhone(): String?
+    suspend fun fetchAccountPhone(): String? = fetchAccountProfile()?.phone10
+
+    /**
+     * rc33: the phone number, name and avatar saved on this Google account. Null when it could not
+     * be read (offline, signed out). One read.
+     */
+    suspend fun fetchAccountProfile(): AccountProfile?
+
+    /**
+     * rc33: remembers the user's own name and avatar on the Google account so a new phone can bring
+     * them back after sign-in. Repeating the same values costs nothing. False when not saved.
+     */
+    suspend fun saveAccountProfile(displayName: String, avatarSeed: String): Boolean
 
     /**
      * Step 5 (background check): one cheap read per trip. Returns, per group id, a number that
