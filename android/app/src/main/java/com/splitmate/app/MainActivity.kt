@@ -10,6 +10,7 @@ import androidx.core.view.WindowCompat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.launch
 import com.splitmate.app.data.SplitMateRoomDatabase
 import com.splitmate.app.data.guide.MapShareTextDetector
 import com.splitmate.app.data.guide.TripGuideServices
@@ -39,15 +40,20 @@ class MainActivity : ComponentActivity() {
                     return SplitMateViewModel(
                         dao = database.dao(),
                         appContext = applicationContext,
-                        authGateway = com.splitmate.app.data.cloud.FirebaseAuthGateway(applicationContext),
-                        cloudLedgerGateway = com.splitmate.app.data.cloud.FirestoreLedgerGateway(applicationContext)
+                        // Step 5: shared with the background check (one connection per app process).
+                        authGateway = com.splitmate.app.data.cloud.CloudServices.auth(applicationContext),
+                        cloudLedgerGateway = com.splitmate.app.data.cloud.CloudServices.ledger(applicationContext)
                     ) as T
                 }
             }
         )[SplitMateViewModel::class.java]
 
+        com.splitmate.app.notify.AppUiState.alive = true
+        com.splitmate.app.notify.TripUpdateScheduler.ensureScheduled(applicationContext)
+
         if (savedInstanceState == null) {
             handleIncomingSyncIntent(intent)
+            openTripFromNotification(intent)
         }
 
         setContent {
@@ -65,6 +71,36 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handleIncomingSyncIntent(intent)
+        openTripFromNotification(intent)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        com.splitmate.app.notify.AppUiState.onScreen = true
+    }
+
+    override fun onStop() {
+        com.splitmate.app.notify.AppUiState.onScreen = false
+        // Step 5: everything on the phone right now has been seen; only later changes are announced.
+        val app = applicationContext
+        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+            runCatching { com.splitmate.app.notify.TripUpdates.markAllSeen(app) }
+        }
+        super.onStop()
+    }
+
+    override fun onDestroy() {
+        if (isFinishing) com.splitmate.app.notify.AppUiState.alive = false
+        super.onDestroy()
+    }
+
+    /** A tap on a trip notification opens that trip. */
+    private fun openTripFromNotification(incomingIntent: Intent?) {
+        if (incomingIntent == null || !::splitMateViewModel.isInitialized) return
+        val groupId = incomingIntent.getStringExtra(com.splitmate.app.notify.TripNotifier.EXTRA_OPEN_GROUP_ID)
+        if (groupId.isNullOrBlank()) return
+        incomingIntent.removeExtra(com.splitmate.app.notify.TripNotifier.EXTRA_OPEN_GROUP_ID)
+        splitMateViewModel.openGroupDetail(groupId)
     }
 
     private fun handleIncomingSyncIntent(incomingIntent: Intent?) {

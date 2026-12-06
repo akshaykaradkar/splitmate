@@ -254,6 +254,23 @@ fun SplitMateApp(viewModel: SplitMateViewModel) {
     val totalBalance by viewModel.totalBalance.collectAsStateWithLifecycle()
     val activeGroups by viewModel.activeGroups.collectAsStateWithLifecycle()
 
+    // Step 5: ask for the Android notification permission once, right after Google sign-in
+    // (notifications only work for signed-in people). Android 12 and older need no prompt.
+    val tripNotificationPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { }
+    LaunchedEffect(uiState.account) {
+        if (uiState.account is com.splitmate.app.ui.account.AccountUiState.SignedIn &&
+            android.os.Build.VERSION.SDK_INT >= 33
+        ) {
+            val notificationStore = com.splitmate.app.notify.TripNotificationStore(context)
+            if (!notificationStore.permissionAsked && !com.splitmate.app.notify.TripNotifier.canPost(context)) {
+                notificationStore.permissionAsked = true
+                runCatching { tripNotificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) }
+            }
+        }
+    }
+
     // Observe and sync 3-Theme Expressive preference across app restarts
     LaunchedEffect(Unit) {
         viewModel.loadInitialPersistedThemeFromPrefs(context)

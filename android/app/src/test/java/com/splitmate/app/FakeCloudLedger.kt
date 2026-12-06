@@ -191,7 +191,17 @@ class FakeCloudServer {
         writeCount = 0
     }
 
+    private val changeStamps = LinkedHashMap<String, Long>()
+
+    /** Mirrors the server time of `extras/meta`: moves on every upload to the trip. */
+    fun changeStamp(groupId: String): Long? = synchronized(this) { changeStamps[groupId] }
+
+    fun isMember(uid: String, groupId: String): Boolean = synchronized(this) {
+        groupDocs[groupId]?.memberUids?.contains(uid) == true
+    }
+
     fun write(groupId: String, writes: List<CloudRecord>): Set<String> = synchronized(this) {
+        if (writes.isNotEmpty()) changeStamps[groupId] = (changeStamps[groupId] ?: 0L) + 1L
         val groupMap = groups.getOrPut(groupId) { LinkedHashMap() }
         val failed = LinkedHashSet<String>()
         for (rec in writes) {
@@ -284,6 +294,20 @@ class FakeCloudLedgerGateway(
         _phoneClaim.value = state
         server.setAccountPhone(currentUid, phone10)
         return state
+    }
+
+    var changeStampReads: Int = 0
+
+    override suspend fun fetchChangeStamps(groupIds: List<String>): Map<String, Long>? {
+        val currentUid = uid ?: return null
+        if (!online) return null
+        val out = LinkedHashMap<String, Long>()
+        for (gid in groupIds) {
+            changeStampReads++
+            if (!server.isMember(currentUid, gid)) continue
+            server.changeStamp(gid)?.let { out[gid] = it }
+        }
+        return out
     }
 
     override suspend fun fetchAccountPhone(): String? {

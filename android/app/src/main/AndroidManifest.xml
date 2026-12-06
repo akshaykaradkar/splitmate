@@ -6,6 +6,8 @@
     <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.READ_CONTACTS" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Step 5: keeps the 15-minute background check scheduled after the phone restarts. -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <!-- Android 11+ (API 30+) Package Visibility for Native 1-Tap UPI Deep-Linking Schemes -->
     <queries>
@@ -104,6 +106,12 @@
                 <data android:mimeType="text/plain" />
             </intent-filter>
         </activity>
+
+        <!-- Step 5: periodic background check for trip changes (JobScheduler, no extra library). -->
+        <service
+            android:name=".notify.TripUpdateJobService"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
 
         <!-- v2.3.5 (#2): secure sharing of the settle-up image (cacheDir/shared_images). -->
         <provider

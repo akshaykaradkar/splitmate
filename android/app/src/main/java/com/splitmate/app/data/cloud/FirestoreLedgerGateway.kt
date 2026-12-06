@@ -635,6 +635,30 @@ class FirestoreLedgerGateway(
         }
     }
 
+    override suspend fun fetchChangeStamps(groupIds: List<String>): Map<String, Long>? {
+        synchronized(lock) { currentUid } ?: return null
+        if (!com.splitmate.app.data.CloudGroupSyncRepository.isInternetAvailable(appContext)) return null
+        val out = LinkedHashMap<String, Long>()
+        for (gid in groupIds) {
+            if (!LedgerRecordCodec.isSafeId(gid)) continue
+            try {
+                withTimeoutOrNull(SINGLE_WRITE_TIMEOUT_MS) {
+                    val snap = db.collection("groups").document(gid)
+                        .collection("extras").document("meta")
+                        .get(Source.SERVER)
+                        .awaitFirestore()
+                    val stamp = snap.getTimestamp("updatedAt")?.toDate()?.time
+                    if (snap.exists() && stamp != null) out[gid] = stamp
+                }
+            } catch (c: CancellationException) {
+                throw c
+            } catch (_: Throwable) {
+                // Not readable (not a member any more, or a network error): leave this trip out.
+            }
+        }
+        return out
+    }
+
     override suspend fun fetchInvites(phone10: String): List<CloudGroupRef>? {
         val pending: Set<String>
         synchronized(lock) {

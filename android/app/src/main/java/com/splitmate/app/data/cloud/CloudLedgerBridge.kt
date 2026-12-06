@@ -43,6 +43,8 @@ class CloudLedgerBridge(
 
     suspend fun fetchAccountPhone(): String? = gateway.fetchAccountPhone()
 
+    suspend fun fetchChangeStamps(groupIds: List<String>): Map<String, Long>? = gateway.fetchChangeStamps(groupIds)
+
     /**
      * rc31 (bug hunt finding 6): member records still alive in Firestore for someone who has been
      * removed. A person can exist under two member ids for one phone number; removing them covers

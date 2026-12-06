@@ -574,6 +574,31 @@ fun UserSettingsScreen(
     @Suppress("UNUSED_VARIABLE") var largestRemainderEnabled by remember { mutableStateOf(prefs.getBoolean("pref_largest_remainder", true)) }
     var includeUpiInWhatsApp by remember { mutableStateOf(prefs.getBoolean("pref_whatsapp_upi", true)) }
     var hapticsEnabled by remember { mutableStateOf(prefs.getBoolean("pref_haptics", true)) }
+    // Step 5: trip notifications. "On" needs both the switch and the Android permission.
+    val tripNotificationStore = remember { com.splitmate.app.notify.TripNotificationStore(context) }
+    var tripNotificationsOn by remember {
+        mutableStateOf(tripNotificationStore.enabled && com.splitmate.app.notify.TripNotifier.canPost(context))
+    }
+    val tripNotificationPermissionLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        tripNotificationsOn = granted && tripNotificationStore.enabled
+    }
+    val setTripNotifications: (Boolean) -> Unit = { on ->
+        tripNotificationStore.enabled = on
+        if (on && !com.splitmate.app.notify.TripNotifier.canPost(context)) {
+            // Android has not allowed notifications yet: ask. The switch turns on once it is granted.
+            tripNotificationsOn = false
+            if (android.os.Build.VERSION.SDK_INT >= 33) {
+                tripNotificationStore.permissionAsked = true
+                runCatching {
+                    tripNotificationPermissionLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+                }
+            }
+        } else {
+            tripNotificationsOn = on
+        }
+    }
 
     val parsedInitialDescriptor = remember(avatarSeed, userName) {
         AvatarSeedCodec.parse(
@@ -1288,7 +1313,7 @@ fun UserSettingsScreen(
                     ) {
                         SettingsRowItem(
                             icon = if (isDarkTheme) Icons.Rounded.DarkMode else Icons.Rounded.LightMode,
-                            shapes = ListItemDefaults.segmentedShapes(index = 0, count = 2),
+                            shapes = ListItemDefaults.segmentedShapes(index = 0, count = 3),
                             containerColor = cardBg,
                             iconBg = activePalette.tertiaryContainer,
                             iconTint = activePalette.onTertiaryContainer,
@@ -1350,7 +1375,7 @@ fun UserSettingsScreen(
 
                         SettingsRowItem(
                             icon = Icons.Rounded.Vibration,
-                            shapes = ListItemDefaults.segmentedShapes(index = 1, count = 2),
+                            shapes = ListItemDefaults.segmentedShapes(index = 1, count = 3),
                             containerColor = cardBg,
                             iconBg = SplitMateThemeTokens.AccentSage.copy(alpha = 0.45f),
                             iconTint = SplitMateThemeTokens.SageText,
@@ -1395,6 +1420,47 @@ fun UserSettingsScreen(
                                     com.splitmate.app.ui.performCrispTactileHaptic(context, settingsLocalView, heavy = true)
                                 }
                             }
+                        )
+
+                        // Step 5: trip notifications while the app is closed.
+                        SettingsRowItem(
+                            icon = Icons.Rounded.Chat,
+                            shapes = ListItemDefaults.segmentedShapes(index = 2, count = 3),
+                            containerColor = cardBg,
+                            iconBg = activePalette.secondaryContainer,
+                            iconTint = activePalette.onSecondaryContainer,
+                            title = "Trip notifications",
+                            subtitle = if (tripNotificationsOn) {
+                                "New expenses, payments and invites. Checked about every 15 minutes."
+                            } else {
+                                "Off. If this will not turn on, allow notifications for SplitMate in Android settings."
+                            },
+                            titleColor = textPrimary,
+                            subtitleColor = textSecondary,
+                            trailingContent = {
+                                Switch(
+                                    checked = tripNotificationsOn,
+                                    onCheckedChange = { setTripNotifications(it) },
+                                    thumbContent = if (tripNotificationsOn) {
+                                        {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Check,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(SwitchDefaults.IconSize)
+                                            )
+                                        }
+                                    } else {
+                                        null
+                                    },
+                                    colors = SwitchDefaults.colors(
+                                        checkedThumbColor = com.splitmate.app.ui.DesignSystemBindings.activePalette.onPrimary,
+                                        checkedTrackColor = activePalette.primary,
+                                        uncheckedThumbColor = activePalette.onSurface,
+                                        uncheckedTrackColor = mutedBg
+                                    )
+                                )
+                            },
+                            onClick = { setTripNotifications(!tripNotificationsOn) }
                         )
                     }
                 }

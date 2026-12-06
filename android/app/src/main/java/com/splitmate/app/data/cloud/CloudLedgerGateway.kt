@@ -74,4 +74,12 @@ interface CloudLedgerGateway {
      * signed out). Lets a new phone that was set up without a number still restore its trips.
      */
     suspend fun fetchAccountPhone(): String?
+
+    /**
+     * Step 5 (background check): one cheap read per trip. Returns, per group id, a number that
+     * changes whenever anyone uploads a change to that trip (the server time of its settings
+     * record, which is rewritten with every upload). Trips that could not be read are left out;
+     * null when signed out or offline.
+     */
+    suspend fun fetchChangeStamps(groupIds: List<String>): Map<String, Long>?
 }
