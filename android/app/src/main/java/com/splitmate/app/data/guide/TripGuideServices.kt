@@ -17,7 +17,6 @@ import com.splitmate.app.data.guide.loop.OkHttpRedirectFetcher
 import com.splitmate.app.data.guide.loop.OkHttpTextFetcher
 import com.splitmate.app.data.guide.loop.ShortLinkResolver
 import com.splitmate.app.data.guide.loop.WdqsNearbySource
-import com.splitmate.app.data.guide.sync.NtfyPlanManifestSync
 import com.splitmate.app.data.guide.sync.TripGuideStore
 import com.splitmate.app.ui.cleanDisplayExpenseTitle
 import com.splitmate.app.ui.extractTravelTicketFromTitle
@@ -42,7 +41,7 @@ import java.io.File
  *
  * Nothing here runs at app start: the object only holds two tiny flows until the Plan tab host
  * first asks for a ViewModel ([createViewModel]); only then are the Wikimedia/WDQS/Nominatim
- * clients, the Room-backed [TripGuideStore], the ntfy plan sync, the flags provider and the
+ * clients, the Room-backed [TripGuideStore], the Firebase plan sync, the flags provider and the
  * connectivity monitor built (each once per process).
  */
 object TripGuideServices {
@@ -70,14 +69,10 @@ object TripGuideServices {
         onBufferOverflow = BufferOverflow.DROP_OLDEST
     )
 
-    /** Group ids whose plan topic changed on the live stream. */
+    /** Group ids whose shared plan changed on the server. */
     val planSyncRequests: SharedFlow<String> = _planSyncRequests.asSharedFlow()
 
-    /**
-     * Live-stream hook: a `splitmate_v2_plan_*` topic fired for the opened trip. Triggers a plan
-     * fetch/merge in that trip's Plan ViewModel (if the Plan tab has been opened; otherwise the
-     * next open polls anyway). Never touches the ledger sync.
-     */
+    /** Asks that trip's Plan screen (if it has been opened) to merge the shared plan now. */
     fun onPlanTopicChanged(groupId: String) {
         if (groupId.isNotBlank()) _planSyncRequests.tryEmit(groupId)
     }
@@ -89,9 +84,6 @@ object TripGuideServices {
     fun onCloudLedgerChanged(groupId: String) {
         if (graph?.planTransport?.hasUnseenCloudPlan(groupId) == true) onPlanTopicChanged(groupId)
     }
-
-    /** True when [topic] is a plan-manifest topic (not a ledger topic). */
-    fun isPlanTopic(topic: String?): Boolean = topic?.startsWith(NtfyPlanManifestSync.TOPIC_PREFIX) == true
 
     // ---- lazy graph -----------------------------------------------------------------------------
 
@@ -123,12 +115,10 @@ object TripGuideServices {
         }
         val nominatim by lazy { NominatimGeocoder(textFetcher, flagsNow) }
         val wdqs by lazy { WdqsNearbySource(textFetcher, flagsNow) }
-        val planSync = NtfyPlanManifestSync(shareStayForGroup = { gid -> store.isShareStay(gid) })
         val environment = AndroidTripGuideEnvironment(appContext, dao)
 
-        // rc33: the plan goes through Firebase as well as the old plan topic.
+        // The shared plan goes through Firebase.
         val planTransport = com.splitmate.app.data.guide.sync.CloudPlanSyncTransport(
-            legacy = NtfyPlanSyncTransport(planSync),
             cloud = { com.splitmate.app.data.cloud.CloudServices.ledgerIfCreated() },
             shareStayForGroup = { gid -> store.isShareStay(gid) }
         )

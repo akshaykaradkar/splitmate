@@ -24,38 +24,6 @@ import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.max
 
-data class CloudUserProfileRecord(
-    val phone10: String,
-    val name: String,
-    val handle: String,
-    val upiVpa: String,
-    val avatarStyle: String,
-    val avatarColorPreset: String,
-    val pinHash: String,
-    val updatedAtEpochMs: Long,
-    val avatarSeed: String = ""
-)
-
-data class CloudPhoneGroupIndexEntry(
-    val groupId: String,
-    val groupName: String,
-    val inviterName: String,
-    val inviterPhone: String,
-    val inviteStatus: String,
-    val updatedAtEpochMs: Long
-)
-
-data class CloudJoinCodeIndexEntry(
-    val code6: String,
-    val groupId: String,
-    val groupName: String,
-    val organizerName: String,
-    val organizerPhone10: String,
-    val updatedAtEpochMs: Long
-)
-
-typealias CloudGroupCodePointer = CloudJoinCodeIndexEntry
-
 data class CloudGroupLedgerDocument(
     val group: ExpenseGroupEntity,
     val members: List<GroupMemberEntity>,
@@ -87,7 +55,6 @@ data class CloudGroupLedgerDocument(
 data class CloudRestoreSummary(
     val restoredJoinedGroupsCount: Int,
     val discoveredPendingInvitesCount: Int,
-    val memberPresenceByPhone: Map<String, Long> = emptyMap(),
     val cloudRestoredGroupsCount: Int = 0,
     /** Trips that arrived through a phone-number invite in Firebase (not counted as restored). */
     val cloudInvitedGroupsCount: Int = 0
@@ -105,53 +72,6 @@ data class LocalTombstoneStore(
 
 object CloudGroupSyncRepository {
 
-    const val ONLINE_PRESENCE_TTL_MS: Long = 90_000L
-    const val CODE_POINTER_REFRESH_INTERVAL_MS: Long = 2L * 60L * 60L * 1000L
-
-    /**
-     * Public ntfy.sh only caches messages for ~12 hours. Discovery records (the per-phone group
-     * index `splitmate_v2_idx_<phone10>` and the user profile `splitmate_v2_u_<phone10>`) are
-     * re-published at half that window so a fresh install / new phone can always restore trips.
-     */
-    const val NTFY_CACHE_WINDOW_MS: Long = 12L * 60L * 60L * 1000L
-    const val DISCOVERY_REFRESH_INTERVAL_MS: Long = NTFY_CACHE_WINDOW_MS / 2L
-    const val PROFILE_REFRESH_CHECK_INTERVAL_MS: Long = 60L * 60L * 1000L
-
-    enum class IndexPushDecision { SKIP, SEED_TOKEN_ONLY, PUSH }
-
-    /**
-     * Decides whether a phone-index entry must be (re)published. Pushes on status change when
-     * network pushes are allowed, and ALWAYS when the last successful push is older than
-     * [DISCOVERY_REFRESH_INTERVAL_MS] (it may have expired from the ntfy cache).
-     */
-    fun decidePhoneIndexPush(
-        nowMs: Long,
-        lastPushedEpochMs: Long,
-        statusChanged: Boolean,
-        forcePush: Boolean,
-        networkPushAllowed: Boolean
-    ): IndexPushDecision {
-        val stale = lastPushedEpochMs <= 0L || (nowMs - lastPushedEpochMs) >= DISCOVERY_REFRESH_INTERVAL_MS
-        return when {
-            forcePush || stale -> IndexPushDecision.PUSH
-            statusChanged && networkPushAllowed -> IndexPushDecision.PUSH
-            statusChanged -> IndexPushDecision.SEED_TOKEN_ONLY
-            else -> IndexPushDecision.SKIP
-        }
-    }
-
-    /** A profile is re-published only when the cloud GET succeeded and returned no record. */
-    fun shouldRepublishProfile(remoteFetchSucceeded: Boolean, remoteProfileExists: Boolean): Boolean =
-        remoteFetchSucceeded && !remoteProfileExists
-
-    /** Extracts (styleId, presetId) from a canonical `seed|gender|style|preset` avatar seed. */
-    fun parseAvatarStyleAndPreset(avatarSeed: String): Pair<String, String> {
-        val parts = avatarSeed.split("|")
-        val style = parts.getOrNull(2)?.trim().orEmpty().ifBlank { "open-peeps" }
-        val preset = parts.getOrNull(3)?.trim().orEmpty().ifBlank { "Buckwheat" }
-        return style to preset
-    }
-
     private const val TOMBSTONE_PREFS_NAME = "splitmate_v2_tombstones"
     private const val SYNC_META_PREFS_NAME = "splitmate_v2_sync_meta"
     private const val CROCKFORD_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
@@ -162,21 +82,9 @@ object CloudGroupSyncRepository {
     var cloudLedger: com.splitmate.app.data.cloud.CloudLedgerBridge? = null
 
     @Volatile
-    internal var ntfyDisabledForTests: Boolean = false
-
-    /** Tests only: when set, every ntfy request is recorded here as "GET <url>" or "POST <topic>". */
-    @Volatile
-    internal var ntfyRequestLogForTests: MutableList<String>? = null
-
-    @Volatile
     private var appContext: Context? = null
 
     private val inMemoryTombstoneStore = ConcurrentHashMap<String, LocalTombstoneStore>()
-    private val lastPushedGroupHashByGroup = ConcurrentHashMap<String, String>()
-    private val lastPushedIndexStatusByGroupPhone = ConcurrentHashMap<String, String>()
-    private val lastCodePublishEpochByGroup = ConcurrentHashMap<String, Long>()
-    private val lastPushedIndexEpochByGroupPhone = ConcurrentHashMap<String, Long>()
-    @Volatile private var lastProfileRefreshCheckEpochMs: Long = 0L
     private val lastLocalMutationEpochByGroup = ConcurrentHashMap<String, Long>()
     private val pendingCloudPushByGroup = ConcurrentHashMap<String, Boolean>()
 
@@ -204,11 +112,9 @@ object CloudGroupSyncRepository {
     fun resetInMemoryStateForTests() {
         cloudLedger = null
         inMemoryTombstoneStore.clear()
-        lastPushedGroupHashByGroup.clear()
-        lastPushedIndexStatusByGroupPhone.clear()
-        lastCodePublishEpochByGroup.clear()
         lastLocalMutationEpochByGroup.clear()
         pendingCloudPushByGroup.clear()
+        lastConfirmedInSyncEpochByGroup.clear()
         GroupLedgerExtrasStore.resetForTests()
         lastCloudDiscoveryAtMs = 0L
         lastCloudDiscoveryBridge = null
@@ -222,21 +128,6 @@ object CloudGroupSyncRepository {
 
     @Volatile
     private var lastCloudDiscoveryBridge: com.splitmate.app.data.cloud.CloudLedgerBridge? = null
-
-    fun isPhoneOnlineNow(
-        phone10: String,
-        presenceMap: Map<String, Long>,
-        nowEpochMs: Long = System.currentTimeMillis()
-    ): Boolean {
-        val norm = PhoneIdentityValidator.normalizeIndianPhone10(phone10)
-        if (norm.length != 10) return false
-        val lastSeen = presenceMap[norm] ?: return false
-        return lastSeen > 0L && (nowEpochMs - lastSeen) <= ONLINE_PRESENCE_TTL_MS
-    }
-
-    private fun sanitizeTopicKey(key: String): String {
-        return key.replace(Regex("[^a-zA-Z0-9_-]"), "_")
-    }
 
     // =========================================================================
     // 6-CHARACTER CROCKFORD BASE32 GROUP JOIN CODE ENGINE (PA-7)
@@ -562,101 +453,6 @@ object CloudGroupSyncRepository {
     // =========================================================================
     // ZERO-DEPENDENCY JSON SERIALIZATION (`org.json.JSONObject` / `JSONArray`)
     // =========================================================================
-
-    fun encodeUserProfileRecord(record: CloudUserProfileRecord): String {
-        return JSONObject().apply {
-            put("phone10", record.phone10)
-            put("name", record.name)
-            put("handle", record.handle)
-            put("upiVpa", record.upiVpa)
-            put("avatarStyle", record.avatarStyle)
-            put("avatarColorPreset", record.avatarColorPreset)
-            put("pinHash", record.pinHash)
-            put("updatedAtEpochMs", record.updatedAtEpochMs)
-            put("avatarSeed", record.avatarSeed)
-        }.toString()
-    }
-
-    fun decodeUserProfileRecord(jsonStr: String): CloudUserProfileRecord? {
-        return try {
-            val obj = JSONObject(jsonStr)
-            val phone10 = obj.optString("phone10", "")
-            if (phone10.isBlank()) return null
-            CloudUserProfileRecord(
-                phone10 = phone10,
-                name = obj.optString("name", ""),
-                handle = obj.optString("handle", ""),
-                upiVpa = obj.optString("upiVpa", ""),
-                avatarStyle = obj.optString("avatarStyle", "open-peeps"),
-                avatarColorPreset = obj.optString("avatarColorPreset", "Buckwheat"),
-                pinHash = obj.optString("pinHash", ""),
-                updatedAtEpochMs = obj.optLong("updatedAtEpochMs", 0L),
-                avatarSeed = obj.optString("avatarSeed", "")
-            )
-        } catch (_: Exception) {
-            null
-        }
-    }
-
-    fun encodePhoneIndexEntry(entry: CloudPhoneGroupIndexEntry): String {
-        return JSONObject().apply {
-            put("groupId", entry.groupId)
-            put("groupName", entry.groupName)
-            put("inviterName", entry.inviterName)
-            put("inviterPhone", entry.inviterPhone)
-            put("inviteStatus", entry.inviteStatus)
-            put("updatedAtEpochMs", entry.updatedAtEpochMs)
-        }.toString()
-    }
-
-    fun decodePhoneIndexEntry(jsonStr: String): CloudPhoneGroupIndexEntry? {
-        return try {
-            val obj = JSONObject(jsonStr)
-            val groupId = obj.optString("groupId", "")
-            if (groupId.isBlank()) return null
-            CloudPhoneGroupIndexEntry(
-                groupId = groupId,
-                groupName = obj.optString("groupName", ""),
-                inviterName = obj.optString("inviterName", ""),
-                inviterPhone = obj.optString("inviterPhone", ""),
-                inviteStatus = obj.optString("inviteStatus", "PENDING"),
-                updatedAtEpochMs = obj.optLong("updatedAtEpochMs", 0L)
-            )
-        } catch (_: Exception) {
-            null
-        }
-    }
-
-    fun encodeJoinCodeIndexEntry(entry: CloudJoinCodeIndexEntry): String {
-        return JSONObject().apply {
-            put("code6", normalizeJoinCode6(entry.code6).ifBlank { deriveGroupJoinCode6(entry.groupId) })
-            put("groupId", entry.groupId)
-            put("groupName", entry.groupName)
-            put("organizerName", entry.organizerName)
-            put("organizerPhone10", PhoneIdentityValidator.normalizeIndianPhone10(entry.organizerPhone10))
-            put("updatedAtEpochMs", entry.updatedAtEpochMs)
-        }.toString()
-    }
-
-    fun decodeJoinCodeIndexEntry(jsonStr: String): CloudJoinCodeIndexEntry? {
-        return try {
-            val obj = JSONObject(jsonStr)
-            val groupId = obj.optString("groupId", "")
-            if (groupId.isBlank()) return null
-            val rawCode = obj.optString("code6", "")
-            val code6 = normalizeJoinCode6(rawCode).ifBlank { deriveGroupJoinCode6(groupId) }
-            CloudJoinCodeIndexEntry(
-                code6 = code6,
-                groupId = groupId,
-                groupName = obj.optString("groupName", "Shared Group"),
-                organizerName = obj.optString("organizerName", ""),
-                organizerPhone10 = PhoneIdentityValidator.normalizeIndianPhone10(obj.optString("organizerPhone10", "")),
-                updatedAtEpochMs = obj.optLong("updatedAtEpochMs", 0L)
-            )
-        } catch (_: Exception) {
-            null
-        }
-    }
 
     fun encodeGroupLedgerDocument(doc: CloudGroupLedgerDocument): String {
         val root = JSONObject()
@@ -994,220 +790,6 @@ object CloudGroupSyncRepository {
         }
     }
 
-    // =========================================================================
-    // STRUCTURAL LEDGER HASH DEDUPLICATION & DELTA INDEX CACHE (F2, F3, PA-5)
-    // =========================================================================
-
-    fun computeStructuralLedgerHash(doc: CloudGroupLedgerDocument): String {
-        val canonical = JSONObject().apply {
-            put("groupId", doc.group.groupId)
-            put("name", doc.group.name)
-            put("currencyCode", doc.group.currencyCode)
-            put("iconName", doc.group.iconName)
-            put("isDemoSeed", doc.group.isDemoSeed)
-            put("organizerPhone10", PhoneIdentityValidator.normalizeIndianPhone10(doc.organizerPhone10))
-            put("joinCode6", normalizeJoinCode6(doc.joinCode6).ifBlank { deriveGroupJoinCode6(doc.group.groupId) })
-            val orgRolesArr = JSONArray()
-            doc.organizerRolesByKey.entries.sortedBy { it.key }.forEach { (k, v) ->
-                if (k.isNotBlank() && v != 0L) {
-                    orgRolesArr.put("$k:${if (v > 0L) 1 else -1}")
-                }
-            }
-            put("organizerRolesByKey", orgRolesArr)
-
-            val membersArr = JSONArray()
-            doc.members.sortedWith(compareBy<GroupMemberEntity> {
-                PhoneIdentityValidator.extractMemberPhone10(it.userPhone, it.upiId).ifBlank { it.memberId }
-            }.thenBy { it.memberId }).forEach { m ->
-                membersArr.put(JSONObject().apply {
-                    put("memberId", m.memberId)
-                    put("name", m.name)
-                    put("avatarSeed", m.avatarSeed)
-                    put("upiId", m.upiId)
-                    put("userPhone", PhoneIdentityValidator.extractMemberPhone10(m.userPhone, m.upiId).ifBlank { m.userPhone })
-                    put("inviteStatus", m.inviteStatus)
-                })
-            }
-            put("members", membersArr)
-
-            val expensesArr = JSONArray()
-            doc.expenses.sortedBy { it.expenseId }.forEach { e ->
-                expensesArr.put(JSONObject().apply {
-                    put("expenseId", e.expenseId)
-                    put("title", e.title)
-                    put("payerId", e.payerId)
-                    put("baseSubtotalCents", e.baseSubtotalCents)
-                    put("taxCents", e.taxCents)
-                    put("tipCents", e.tipCents)
-                    put("totalAmountCents", e.totalAmountCents)
-                    put("lockedMultiplier", e.lockedMultiplier)
-                    put("unassignedBaseCents", e.unassignedBaseCents)
-                    put("currencyCode", e.currencyCode)
-                    put("lockedExchangeRate", e.lockedExchangeRate)
-                    put("expenseCategory", e.expenseCategory)
-                    put("travelPnr", e.travelPnr)
-                    put("providerName", e.providerName)
-                    put("scheduledAtEpochMs", e.scheduledAtEpochMs ?: -1L)
-                    // v2.3.5: only when present, so pre-v2.3.5 hashes stay byte-identical.
-                    e.categoryRef?.takeIf { it.isNotBlank() }?.let { put("categoryRef", it) }
-                    e.createdByPhone?.takeIf { it.isNotBlank() }?.let { put("createdByPhone", it) }
-                    // v2.4.0 P1: only when versioned, so unversioned hashes stay byte-identical.
-                    if (e.rowVersion > 0L) put("rv", e.rowVersion)
-                })
-            }
-            put("expenses", expensesArr)
-
-            val splitsArr = JSONArray()
-            doc.splits.sortedWith(compareBy<ExpenseSplitEntity> { it.expenseId }.thenBy { it.memberId }.thenBy { it.splitId }).forEach { s ->
-                splitsArr.put(JSONObject().apply {
-                    put("splitId", s.splitId)
-                    put("expenseId", s.expenseId)
-                    put("memberId", s.memberId)
-                    put("baseClaimedCents", s.baseClaimedCents)
-                    put("finalOwedCents", s.finalOwedCents)
-                    put("plusOneCent", s.plusOneCent)
-                })
-            }
-            put("splits", splitsArr)
-
-            val settlementsArr = JSONArray()
-            doc.settlements.sortedBy { it.settlementId }.forEach { st ->
-                settlementsArr.put(JSONObject().apply {
-                    put("settlementId", st.settlementId)
-                    put("fromMemberId", st.fromMemberId)
-                    put("toMemberId", st.toMemberId)
-                    put("amountCents", st.amountCents)
-                    put("currencyCode", st.currencyCode)
-                    put("settledAt", st.settledAt)
-                })
-            }
-            put("settlements", settlementsArr)
-
-            put("deletedExpenseIds", JSONArray(doc.deletedExpenseIds.keys.sorted()))
-            put("deletedMemberIds", JSONArray(doc.deletedMemberIds.keys.sorted()))
-            put("removedMemberPhones", JSONArray(doc.removedMemberPhones.keys.sorted()))
-            put("deletedSettlementIds", JSONArray(doc.deletedSettlementIds.keys.sorted()))
-            put("flightPnrs", JSONArray(doc.flightVaultByPnr.entries.sortedBy { it.key }.map { "${it.key}:${it.value}" }))
-            put("trainPnrs", JSONArray(doc.trainSnapshotByPnr.entries.sortedBy { it.key }.map { "${it.key}:${it.value}" }))
-            // v2.3.5 additive keys: folded in ONLY when non-empty / present (legacy hashes unchanged).
-            if (doc.customCategories.isNotEmpty()) {
-                put(GroupLedgerExtrasCodec.KEY_CUSTOM_CATEGORIES, GroupLedgerExtrasCodec.canonicalCustomCategories(doc.customCategories))
-            }
-            doc.tripLifecycle?.let {
-                put(GroupLedgerExtrasCodec.KEY_TRIP_LIFECYCLE, GroupLedgerExtrasCodec.canonicalTripLifecycle(it))
-            }
-        }.toString()
-
-        val digest = MessageDigest.getInstance("SHA-256").digest(canonical.toByteArray(Charsets.UTF_8))
-        return digest.joinToString("") { "%02x".format(it) }
-    }
-
-    private fun getLastPushedGroupHash(context: Context?, groupId: String): String {
-        val mem = lastPushedGroupHashByGroup[groupId]
-        if (!mem.isNullOrBlank()) return mem
-        val ctx = resolveContext(context) ?: return ""
-        return try {
-            ctx.getSharedPreferences(SYNC_META_PREFS_NAME, Context.MODE_PRIVATE)
-                .getString("hash_$groupId", "")
-                .orEmpty()
-                .also { if (it.isNotBlank()) lastPushedGroupHashByGroup[groupId] = it }
-        } catch (_: Exception) {
-            ""
-        }
-    }
-
-    private fun setLastPushedGroupHash(context: Context?, groupId: String, hash: String) {
-        lastPushedGroupHashByGroup[groupId] = hash
-        val ctx = resolveContext(context) ?: return
-        try {
-            ctx.getSharedPreferences(SYNC_META_PREFS_NAME, Context.MODE_PRIVATE)
-                .edit()
-                .putString("hash_$groupId", hash)
-                .apply()
-        } catch (_: Exception) {
-        }
-    }
-
-    private fun getLastPushedIndexStatus(context: Context?, groupId: String, phone10: String): String {
-        val key = "${groupId}_$phone10"
-        val mem = lastPushedIndexStatusByGroupPhone[key]
-        if (!mem.isNullOrBlank()) return mem
-        val ctx = resolveContext(context) ?: return ""
-        return try {
-            ctx.getSharedPreferences(SYNC_META_PREFS_NAME, Context.MODE_PRIVATE)
-                .getString("idx_$key", "")
-                .orEmpty()
-                .also { if (it.isNotBlank()) lastPushedIndexStatusByGroupPhone[key] = it }
-        } catch (_: Exception) {
-            ""
-        }
-    }
-
-    private fun setLastPushedIndexStatus(context: Context?, groupId: String, phone10: String, status: String) {
-        val key = "${groupId}_$phone10"
-        lastPushedIndexStatusByGroupPhone[key] = status
-        val ctx = resolveContext(context) ?: return
-        try {
-            ctx.getSharedPreferences(SYNC_META_PREFS_NAME, Context.MODE_PRIVATE)
-                .edit()
-                .putString("idx_$key", status)
-                .apply()
-        } catch (_: Exception) {
-        }
-    }
-
-    private fun getLastPushedIndexEpoch(context: Context?, groupId: String, phone10: String): Long {
-        val key = "${groupId}_$phone10"
-        val mem = lastPushedIndexEpochByGroupPhone[key]
-        if (mem != null && mem > 0L) return mem
-        val ctx = resolveContext(context) ?: return 0L
-        return try {
-            ctx.getSharedPreferences(SYNC_META_PREFS_NAME, Context.MODE_PRIVATE)
-                .getLong("idx_ts_$key", 0L)
-                .also { if (it > 0L) lastPushedIndexEpochByGroupPhone[key] = it }
-        } catch (_: Exception) {
-            0L
-        }
-    }
-
-    private fun setLastPushedIndexEpoch(context: Context?, groupId: String, phone10: String, epochMs: Long) {
-        val key = "${groupId}_$phone10"
-        lastPushedIndexEpochByGroupPhone[key] = epochMs
-        val ctx = resolveContext(context) ?: return
-        try {
-            ctx.getSharedPreferences(SYNC_META_PREFS_NAME, Context.MODE_PRIVATE)
-                .edit()
-                .putLong("idx_ts_$key", epochMs)
-                .apply()
-        } catch (_: Exception) {
-        }
-    }
-
-    private fun getLastCodePublishEpoch(context: Context?, groupId: String): Long {
-        val mem = lastCodePublishEpochByGroup[groupId]
-        if (mem != null && mem > 0L) return mem
-        val ctx = resolveContext(context) ?: return 0L
-        return try {
-            ctx.getSharedPreferences(SYNC_META_PREFS_NAME, Context.MODE_PRIVATE)
-                .getLong("code_ts_$groupId", 0L)
-                .also { if (it > 0L) lastCodePublishEpochByGroup[groupId] = it }
-        } catch (_: Exception) {
-            0L
-        }
-    }
-
-    private fun setLastCodePublishEpoch(context: Context?, groupId: String, epochMs: Long) {
-        lastCodePublishEpochByGroup[groupId] = epochMs
-        val ctx = resolveContext(context) ?: return
-        try {
-            ctx.getSharedPreferences(SYNC_META_PREFS_NAME, Context.MODE_PRIVATE)
-                .edit()
-                .putLong("code_ts_$groupId", epochMs)
-                .apply()
-        } catch (_: Exception) {
-        }
-    }
-
     private fun getLastLocalMutationEpoch(context: Context?, groupId: String): Long {
         val mem = lastLocalMutationEpochByGroup[groupId]
         if (mem != null && mem > 0L) return mem
@@ -1269,301 +851,6 @@ object CloudGroupSyncRepository {
         } catch (_: Exception) {
             true
         }
-    }
-
-    // =========================================================================
-    // CLOUD NTFY JSON CHANNEL TRANSPORT + EXPONENTIAL BACKOFF (F4)
-    // =========================================================================
-
-    private const val GZIP_PREFIX = "SMGZ:"
-
-    internal fun compressPayloadIfNeeded(rawJson: String): String {
-        val rawBytes = rawJson.toByteArray(Charsets.UTF_8)
-        if (rawBytes.size <= 3000) return rawJson
-        return try {
-            val bos = java.io.ByteArrayOutputStream()
-            java.util.zip.GZIPOutputStream(bos).use { gzip ->
-                gzip.write(rawBytes)
-            }
-            GZIP_PREFIX + java.util.Base64.getEncoder().encodeToString(bos.toByteArray())
-        } catch (_: Exception) {
-            rawJson
-        }
-    }
-
-    internal fun decompressPayloadIfNeeded(payload: String): String {
-        val trimmed = payload.trim()
-        if (!trimmed.startsWith(GZIP_PREFIX)) return trimmed
-        return try {
-            val compressedBytes = java.util.Base64.getDecoder().decode(trimmed.removePrefix(GZIP_PREFIX))
-            java.util.zip.GZIPInputStream(java.io.ByteArrayInputStream(compressedBytes)).use { gis ->
-                InputStreamReader(gis, Charsets.UTF_8).readText()
-            }
-        } catch (_: Exception) {
-            trimmed
-        }
-    }
-
-    private fun downloadAttachmentText(attachmentUrl: String): String? {
-        return try {
-            val conn = (URL(attachmentUrl).openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 5000
-                readTimeout = 5000
-            }
-            if (conn.responseCode == 200) {
-                InputStreamReader(conn.inputStream, Charsets.UTF_8).use { it.readText() }
-            } else {
-                null
-            }
-        } catch (_: Exception) {
-            null
-        }
-    }
-
-    private fun extractNtfyEventPayload(eventJson: JSONObject): String? {
-        val attachmentUrl = eventJson.optJSONObject("attachment")?.optString("url", "").orEmpty()
-        val rawContent = if (attachmentUrl.isNotBlank()) {
-            downloadAttachmentText(attachmentUrl) ?: eventJson.optString("message", "")
-        } else {
-            eventJson.optString("message", "")
-        }
-        if (rawContent.isBlank()) return null
-        return decompressPayloadIfNeeded(rawContent).takeIf { it.isNotBlank() }
-    }
-
-    private suspend fun executeNtfyGetWithBackoff(urlStr: String): List<String>? = withContext(Dispatchers.IO) {
-        ntfyRequestLogForTests?.add("GET $urlStr")
-        if (ntfyDisabledForTests) return@withContext null
-        val backoffDelaysMs = longArrayOf(800L, 2000L, 4000L)
-        for (attempt in 0 until 4) {
-            var retryDelayMs = if (attempt < backoffDelaysMs.size) backoffDelaysMs[attempt] else 4000L
-            try {
-                val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-                    requestMethod = "GET"
-                    connectTimeout = 6000
-                    readTimeout = 6000
-                }
-                val code = conn.responseCode
-                if (code == 200) {
-                    return@withContext InputStreamReader(conn.inputStream, Charsets.UTF_8).use { it.readLines() }
-                }
-                if (code != 429 && code !in 500..599) {
-                    return@withContext null
-                }
-                val retryAfterSec = conn.getHeaderField("Retry-After")?.trim()?.toLongOrNull()
-                if (retryAfterSec != null && retryAfterSec > 0L) {
-                    retryDelayMs = (retryAfterSec * 1000L).coerceAtMost(5500L)
-                }
-            } catch (_: IOException) {
-                // Retry transient network IOException on attempts 0..2
-            } catch (_: Exception) {
-                return@withContext null
-            }
-            if (attempt < 3) {
-                delay(retryDelayMs)
-            }
-        }
-        return@withContext null
-    }
-
-    private suspend fun executeNtfyPostWithBackoff(topic: String, wirePayload: String): Boolean = withContext(Dispatchers.IO) {
-        ntfyRequestLogForTests?.add("POST $topic")
-        if (ntfyDisabledForTests) return@withContext false
-        val urlStr = "https://ntfy.sh/$topic"
-        val payloadBytes = wirePayload.toByteArray(Charsets.UTF_8)
-        val backoffDelaysMs = longArrayOf(800L, 2000L, 4200L)
-        for (attempt in 0 until 4) {
-            var retryDelayMs = if (attempt < backoffDelaysMs.size) backoffDelaysMs[attempt] else 4200L
-            try {
-                val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-                    requestMethod = "POST"
-                    setRequestProperty("Title", "SplitMateSync")
-                    setRequestProperty("Cache", "yes")
-                    if (payloadBytes.size > 3800) {
-                        setRequestProperty("Filename", "ledger.txt")
-                    }
-                    doOutput = true
-                    connectTimeout = 6000
-                    readTimeout = 6000
-                }
-                conn.outputStream.use { os ->
-                    os.write(payloadBytes)
-                }
-                val code = conn.responseCode
-                if (code == 200) {
-                    return@withContext true
-                }
-                if (code != 429 && code !in 500..599) {
-                    return@withContext false
-                }
-                val retryAfterSec = conn.getHeaderField("Retry-After")?.trim()?.toLongOrNull()
-                if (retryAfterSec != null && retryAfterSec > 0L) {
-                    retryDelayMs = (retryAfterSec * 1000L).coerceAtMost(5500L)
-                }
-            } catch (_: IOException) {
-                // Retry transient network IOException on attempts 0..2
-            } catch (_: Exception) {
-                return@withContext false
-            }
-            if (attempt < 3) {
-                delay(retryDelayMs)
-            }
-        }
-        return@withContext false
-    }
-
-    private suspend fun fetchNtfySnapshot(topic: String): String? = withContext(Dispatchers.IO) {
-        val lines = executeNtfyGetWithBackoff("https://ntfy.sh/$topic/json?poll=1&since=all")
-            ?: return@withContext null
-        var bestEventJson: JSONObject? = null
-        var bestTime = 0L
-        for (line in lines) {
-            if (line.isBlank()) continue
-            try {
-                val json = JSONObject(line)
-                if (json.optString("event") == "message") {
-                    val time = json.optLong("time", 0L)
-                    if (time >= bestTime) {
-                        bestTime = time
-                        bestEventJson = json
-                    }
-                }
-            } catch (_: Exception) {
-            }
-        }
-        return@withContext bestEventJson?.let { extractNtfyEventPayload(it) }
-    }
-
-    /**
-     * Fetches the group ledger topic (`splitmate_v2_grp_<groupId>`) and folds the last 6 valid
-     * `CloudGroupLedgerDocument` snapshots in chronological order using [mergeGroupLedgerDocuments].
-     *
-     * Returns `Pair<CloudGroupLedgerDocument?, Boolean>` where the second element (`fetchSucceeded`)
-     * is `true` iff the HTTP GET succeeded (`200 OK`, even if 0 messages exist yet) and `false`
-     * if the HTTP GET failed due to network error or rate-limiting (`429`).
-     *
-     * Folding the recent message window guarantees that even if two phones push concurrently
-     * within the same second, no expense, split, member, or tombstone in the recent log is ever lost.
-     */
-    private suspend fun fetchRemoteGroupLedgerOutcome(
-        topic: String,
-        localUserPhone10: String,
-        localUserAvatarSeed: String,
-        versionHistory: com.splitmate.app.ExpenseVersioning.History? = null
-    ): Pair<CloudGroupLedgerDocument?, Boolean> = withContext(Dispatchers.IO) {
-        val lines = executeNtfyGetWithBackoff("https://ntfy.sh/$topic/json?poll=1&since=all")
-            ?: return@withContext (null to false)
-        val messageEvents = mutableListOf<Pair<Long, JSONObject>>()
-        for (line in lines) {
-            if (line.isBlank()) continue
-            try {
-                val json = JSONObject(line)
-                if (json.optString("event") == "message") {
-                    messageEvents.add(json.optLong("time", 0L) to json)
-                }
-            } catch (_: Exception) {
-            }
-        }
-        if (messageEvents.isEmpty()) return@withContext (null to true)
-
-        val recentEvents = messageEvents
-            .sortedBy { it.first }
-            .takeLast(6)
-            .map { it.second }
-
-        var foldedDoc: CloudGroupLedgerDocument? = null
-        for (eventJson in recentEvents) {
-            val payload = extractNtfyEventPayload(eventJson) ?: continue
-            val doc = decodeGroupLedgerDocument(payload) ?: continue
-            foldedDoc = if (foldedDoc == null) {
-                doc
-            } else {
-                mergeGroupLedgerDocuments(
-                    localDoc = foldedDoc,
-                    remoteDoc = doc,
-                    localUserPhone10 = localUserPhone10,
-                    localUserAvatarSeed = localUserAvatarSeed,
-                    versionHistory = versionHistory
-                )
-            }
-        }
-        return@withContext (foldedDoc to true)
-    }
-
-    private suspend fun fetchAllNtfyMessages(topic: String): List<String> = withContext(Dispatchers.IO) {
-        val lines = executeNtfyGetWithBackoff("https://ntfy.sh/$topic/json?poll=1&since=all")
-            ?: return@withContext emptyList()
-        val messages = mutableListOf<String>()
-        for (line in lines) {
-            if (line.isBlank()) continue
-            try {
-                val json = JSONObject(line)
-                if (json.optString("event") == "message") {
-                    val extracted = extractNtfyEventPayload(json)
-                    if (!extracted.isNullOrBlank()) {
-                        messages.add(extracted)
-                    }
-                }
-            } catch (_: Exception) {
-            }
-        }
-        return@withContext messages
-    }
-
-    fun groupTopicForGroupId(groupId: String): String =
-        "splitmate_v2_grp_${sanitizeTopicKey(groupId)}"
-
-    /** v2.3.4: dedicated ntfy topic for the group's Trip plan manifest (never carries ledger data). */
-    fun groupPlanTopicForGroupId(groupId: String): String =
-        "splitmate_v2_plan_${sanitizeTopicKey(groupId)}"
-
-    /**
-     * Opens a single real-time HTTP pub/sub stream on ntfy.sh across [topics] and suspends until
-     * any member on another device publishes a "message" event, returning the changed topic name
-     * in < 1 second (or null on keepalive timeout / disconnect).
-     */
-    suspend fun awaitLiveCloudTopicChange(topics: List<String>): String? = withContext(Dispatchers.IO) {
-        val cleanTopics = topics.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(12)
-        if (cleanTopics.isEmpty()) return@withContext null
-        val urlStr = "https://ntfy.sh/${cleanTopics.joinToString(",")}/json"
-        var conn: HttpURLConnection? = null
-        return@withContext try {
-            conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 8000
-                readTimeout = 55000
-            }
-            if (conn.responseCode != 200) {
-                return@withContext null
-            }
-            java.io.BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->
-                while (true) {
-                    val line = reader.readLine() ?: break
-                    if (line.isBlank()) continue
-                    try {
-                        val json = JSONObject(line)
-                        if (json.optString("event") == "message") {
-                            val changedTopic = json.optString("topic", "").trim()
-                            if (changedTopic.isNotEmpty()) {
-                                return@withContext changedTopic
-                            }
-                        }
-                    } catch (_: Exception) {
-                    }
-                }
-            }
-            null
-        } catch (_: Exception) {
-            null
-        } finally {
-            runCatching { conn?.disconnect() }
-        }
-    }
-
-    private suspend fun pushNtfySnapshot(topic: String, jsonPayload: String): Boolean = withContext(Dispatchers.IO) {
-        val wirePayload = compressPayloadIfNeeded(jsonPayload)
-        return@withContext executeNtfyPostWithBackoff(topic, wirePayload)
     }
 
     // =========================================================================
@@ -2215,92 +1502,6 @@ object CloudGroupSyncRepository {
         )
     }
 
-    suspend fun pushUserProfileToCloud(
-        profile: UserProfileEntity,
-        avatarStyle: String = "open-peeps",
-        avatarColorPreset: String = "Buckwheat"
-    ): Boolean {
-        val phone10 = PhoneIdentityValidator.normalizeIndianPhone10(profile.userPhone)
-        if (phone10.isEmpty()) return false
-        val topic = "splitmate_v2_u_$phone10"
-        val record = CloudUserProfileRecord(
-            phone10 = phone10,
-            name = profile.name,
-            handle = profile.name.lowercase().replace(" ", "_"),
-            upiVpa = profile.upiId,
-            avatarStyle = avatarStyle,
-            avatarColorPreset = avatarColorPreset,
-            pinHash = profile.pinHash,
-            updatedAtEpochMs = System.currentTimeMillis(),
-            avatarSeed = profile.avatarSeed
-        )
-        return pushNtfySnapshot(topic, encodeUserProfileRecord(record))
-    }
-
-    /**
-     * Re-publishes the local user profile when it has expired from the ntfy cache, so that
-     * signing in on a new device with the same phone number finds the account. Never overwrites
-     * an existing cloud profile (another device may have newer data). Throttled to one GET per
-     * [PROFILE_REFRESH_CHECK_INTERVAL_MS].
-     */
-    suspend fun refreshUserProfileInCloudIfExpired(profile: UserProfileEntity?, nowMs: Long = System.currentTimeMillis()): Boolean {
-        if (profile == null) return false
-        val phone10 = PhoneIdentityValidator.normalizeIndianPhone10(profile.userPhone)
-        if (phone10.length != 10) return false
-        if (nowMs - lastProfileRefreshCheckEpochMs < PROFILE_REFRESH_CHECK_INTERVAL_MS) return false
-        lastProfileRefreshCheckEpochMs = nowMs
-        val lines = executeNtfyGetWithBackoff("https://ntfy.sh/splitmate_v2_u_$phone10/json?poll=1&since=all")
-        val fetchSucceeded = lines != null
-        val exists = lines.orEmpty().any { line ->
-            line.isNotBlank() && runCatching { JSONObject(line).optString("event") == "message" }.getOrDefault(false)
-        }
-        if (!shouldRepublishProfile(fetchSucceeded, exists)) return false
-        val (style, preset) = parseAvatarStyleAndPreset(profile.avatarSeed)
-        return pushUserProfileToCloud(profile, avatarStyle = style, avatarColorPreset = preset)
-    }
-
-    suspend fun fetchUserProfileFromCloud(phone10: String): CloudUserProfileRecord? {
-        val normPhone = PhoneIdentityValidator.normalizeIndianPhone10(phone10)
-        if (normPhone.isEmpty()) return null
-        val topic = "splitmate_v2_u_$normPhone"
-        val json = fetchNtfySnapshot(topic) ?: return null
-        return decodeUserProfileRecord(json)
-    }
-
-    suspend fun pushCrossDeviceOtpChallengeToVerifiedPrimary(
-        phone10: String,
-        encryptedChallengeJson: String
-    ): Boolean {
-        val normPhone = PhoneIdentityValidator.normalizeIndianPhone10(phone10)
-        if (normPhone.isEmpty() || encryptedChallengeJson.isBlank()) return false
-        val existingProfile = fetchUserProfileFromCloud(normPhone) ?: return false
-        if (existingProfile.pinHash.isBlank()) return false
-        val topic = "splitmate_v2_otp_push_$normPhone"
-        return pushNtfySnapshot(topic, encryptedChallengeJson)
-    }
-
-    suspend fun pushPhoneIndexEntry(entry: CloudPhoneGroupIndexEntry, targetPhone10: String): Boolean {
-        val normPhone = PhoneIdentityValidator.normalizeIndianPhone10(targetPhone10)
-        if (normPhone.isEmpty()) return false
-        val idxTopic = "splitmate_v2_idx_$normPhone"
-        return pushNtfySnapshot(idxTopic, encodePhoneIndexEntry(entry))
-    }
-
-    suspend fun pushJoinCodePointer(entry: CloudJoinCodeIndexEntry): Boolean {
-        val normCode = normalizeJoinCode6(entry.code6).ifBlank { deriveGroupJoinCode6(entry.groupId) }
-        if (normCode.length != 6 || entry.groupId.isBlank()) return false
-        val codeTopic = "splitmate_v2_code_$normCode"
-        return pushNtfySnapshot(codeTopic, encodeJoinCodeIndexEntry(entry.copy(code6 = normCode)))
-    }
-
-    suspend fun fetchJoinCodePointer(code6: String): CloudJoinCodeIndexEntry? {
-        val normCode = normalizeJoinCode6(code6)
-        if (normCode.length != 6) return null
-        val codeTopic = "splitmate_v2_code_$normCode"
-        val raw = fetchNtfySnapshot(codeTopic) ?: return null
-        return decodeJoinCodeIndexEntry(raw)
-    }
-
     suspend fun joinGroupByCodeFromCloud(
         context: Context?,
         dao: SplitMateDao,
@@ -2313,16 +1514,12 @@ object CloudGroupSyncRepository {
         val ctxPre = resolveContext(context)
         val normCode = normalizeJoinCode6(rawCode6)
         val cleanExplicitGid = explicitGroupId.trim()
-        val pointer = if (normCode.length == 6) fetchJoinCodePointer(normCode) else null
-        val pointerGid = pointer?.groupId?.trim().orEmpty()
-        val cloudGid = if (cleanExplicitGid.isBlank() && pointerGid.isBlank() && normCode.length == 6) {
+        val cloudGid = if (cleanExplicitGid.isBlank() && normCode.length == 6) {
             runCatching { cloudLedger?.findGroupIdByCode(normCode) }.getOrNull()?.trim().orEmpty()
         } else {
             ""
         }
-        val targetGroupId = cleanExplicitGid
-            .ifBlank { pointerGid }
-            .ifBlank { cloudGid }
+        val targetGroupId = cleanExplicitGid.ifBlank { cloudGid }
         if (targetGroupId.isBlank()) return null
 
         val isGroupLocalBeforeLock = dao.getGroupById(targetGroupId) != null
@@ -2350,13 +1547,7 @@ object CloudGroupSyncRepository {
 
             val localProfile = dao.getUserProfile()
             val localAvatarSeed = cleanSeed.ifBlank { localProfile?.avatarSeed?.trim().orEmpty() }
-            val topic = "splitmate_v2_grp_${sanitizeTopicKey(targetGroupId)}"
-            val (ntfyRemoteDoc, _) = fetchRemoteGroupLedgerOutcome(
-                topic = topic,
-                localUserPhone10 = normPhone,
-                localUserAvatarSeed = localAvatarSeed
-            )
-            val remoteDoc = ntfyRemoteDoc ?: runCatching {
+            val remoteDoc = runCatching {
                 cloudLedger?.snapshot(targetGroupId)?.doc
             }.getOrNull()
             if (remoteDoc == null && dao.getGroupById(targetGroupId) == null) {
@@ -2532,48 +1723,12 @@ object CloudGroupSyncRepository {
             setGroupPendingCloudPush(ctx, groupId, true)
         }
 
-        val topic = "splitmate_v2_grp_${sanitizeTopicKey(groupId)}"
-        // v2.4.0 P1: versions this phone already knows, used while folding the recent cloud snapshots
-        // (an older app's stale copy among them loses to a newer version instead of winning by time).
+        // Versions this phone already knows (an older copy loses to a newer version instead of winning by time).
         val preMergeHistory = ExpenseVersionSync.loadHistory(dao, groupId)
-        // Sync step 2: the Firestore copy (null unless signed in, attached and confirmed by the server).
+        // The Firestore copy (null unless signed in, attached and confirmed by the server).
         val cloudBridge = cloudLedger
         val cloudBase = runCatching { cloudBridge?.snapshot(groupId) }.getOrNull()
-        val cloudBaseDoc = cloudBase?.doc
-        // rc30: a trip being restored onto this phone (not here yet, nothing changed locally). It is
-        // only downloaded: nothing is re-uploaded or re-announced through ntfy, which rate-limits and
-        // made a fresh install take minutes. The next normal sync does the usual ntfy round.
-        val restoreMode = !rawExplicitMutation && dao.getGroupById(groupId) == null
-        val (ntfyRemoteDoc, ntfyFetchSucceeded) = if (restoreMode && cloudBaseDoc != null) {
-            // Firebase already has the trip: skip the ntfy download as well.
-            null to false
-        } else {
-            fetchRemoteGroupLedgerOutcome(
-                topic = topic,
-                localUserPhone10 = normLocalPhone,
-                localUserAvatarSeed = localAvatarSeed,
-                versionHistory = preMergeHistory
-            )
-        }
-        val remoteDoc = when {
-            ntfyRemoteDoc == null -> cloudBaseDoc
-            cloudBaseDoc == null -> ntfyRemoteDoc
-            else -> {
-                val (older, newer) = if (ntfyRemoteDoc.updatedAtEpochMs <= cloudBaseDoc.updatedAtEpochMs) {
-                    ntfyRemoteDoc to cloudBaseDoc
-                } else {
-                    cloudBaseDoc to ntfyRemoteDoc
-                }
-                mergeGroupLedgerDocuments(
-                    localDoc = older,
-                    remoteDoc = newer,
-                    localUserPhone10 = normLocalPhone,
-                    localUserAvatarSeed = localAvatarSeed,
-                    versionHistory = preMergeHistory
-                )
-            }
-        }
-        val remoteFetchSucceeded = ntfyFetchSucceeded || cloudBaseDoc != null
+        val remoteDoc = cloudBase?.doc
         var mergeHistory: com.splitmate.app.ExpenseVersioning.History? = preMergeHistory
 
         val localGroup = dao.getGroupById(groupId)
@@ -2733,18 +1888,7 @@ object CloudGroupSyncRepository {
             if (additionalDeletedMemberIds.isNotEmpty() || additionalRemovedMemberPhones.isNotEmpty()) {
                 val pushMs = System.currentTimeMillis()
                 val docToPush = mergedDoc.copy(updatedAtEpochMs = pushMs)
-                pushNtfySnapshot(topic, encodeGroupLedgerDocument(docToPush))
                 runCatching { cloudBridge?.push(groupId, cloudBase, docToPush) }
-                val removedIdxEntry = CloudPhoneGroupIndexEntry(
-                    groupId = groupId,
-                    groupName = mergedDoc.group.name,
-                    inviterName = localUserName,
-                    inviterPhone = normLocalPhone,
-                    inviteStatus = "REMOVED",
-                    updatedAtEpochMs = pushMs
-                )
-                pushPhoneIndexEntry(removedIdxEntry, normLocalPhone)
-                setLastPushedIndexStatus(ctx, groupId, normLocalPhone, "REMOVED")
             }
             runCatching { cloudBridge?.leave(groupId) }
             if (normLocalPhone.length == 10) {
@@ -2868,10 +2012,6 @@ object CloudGroupSyncRepository {
         }
 
         val postMergeMs = System.currentTimeMillis()
-        val updatedPresence = mergedDoc.memberPresenceByPhone.toMutableMap()
-        if (normLocalPhone.length == 10) {
-            updatedPresence[normLocalPhone] = postMergeMs
-        }
         val syncedExpenses = mergedDoc.expenses.map {
             if (it.syncStatus != "SYNCED") it.copy(syncStatus = "SYNCED") else it
         }
@@ -2881,47 +2021,17 @@ object CloudGroupSyncRepository {
         val mergedDocUpdated = mergedDoc.copy(
             expenses = syncedExpenses,
             settlements = syncedSettlements,
-            updatedAtEpochMs = if (hasExplicitMutation) postMergeMs else max(mergedDoc.updatedAtEpochMs, postMergeMs),
-            memberPresenceByPhone = updatedPresence
+            updatedAtEpochMs = if (hasExplicitMutation) postMergeMs else max(mergedDoc.updatedAtEpochMs, postMergeMs)
         )
 
-        // F2: Structural SHA-256 hash deduplication — never overwrite cloud when a passive GET failed (!ntfyFetchSucceeded)
-        val newStructuralHash = computeStructuralLedgerHash(mergedDocUpdated)
-        val remoteStructuralHash = ntfyRemoteDoc?.let { computeStructuralLedgerHash(it) }.orEmpty()
-        val lastLocalPushedHash = getLastPushedGroupHash(ctx, groupId)
-        val shouldPushLedger = when {
-            restoreMode -> false
-            forceIndexPush -> true
-            !ntfyFetchSucceeded && !hasExplicitMutation -> false
-            ntfyRemoteDoc == null -> hasExplicitMutation || ntfyFetchSucceeded
-            newStructuralHash != remoteStructuralHash -> true
-            hasExplicitMutation && newStructuralHash != lastLocalPushedHash -> true
-            else -> false
-        }
-
-        var cloudSyncedConfirmed = false
-        if (shouldPushLedger) {
-            val pushedOk = pushNtfySnapshot(topic, encodeGroupLedgerDocument(mergedDocUpdated))
-            if (pushedOk) {
-                setLastPushedGroupHash(ctx, groupId, newStructuralHash)
-                setGroupPendingCloudPush(ctx, groupId, false)
-                cloudSyncedConfirmed = true
-            } else {
-                // Network push failed (device offline or rate-limited); keep pending flag true so it auto-flushes when internet returns
-                setGroupPendingCloudPush(ctx, groupId, true)
-            }
-        } else if (ntfyRemoteDoc != null && newStructuralHash == remoteStructuralHash) {
-            setLastPushedGroupHash(ctx, groupId, newStructuralHash)
-            setGroupPendingCloudPush(ctx, groupId, false)
-            cloudSyncedConfirmed = true
-        }
-        // Sync step 2: upload only the records that differ from the Firestore copy read above.
+        // rc34: Firebase is the only sync. Upload only the records that differ from the copy read above.
         val cloudPushOk = if (cloudBridge != null) {
             runCatching { cloudBridge.push(groupId, cloudBase, mergedDocUpdated) }.getOrNull()
         } else {
             null
         }
-        if (cloudPushOk == true) cloudSyncedConfirmed = true
+        // Confirmed only when the server accepted everything (null = signed out, offline or not attached yet).
+        val cloudSyncedConfirmed = cloudPushOk == true
         // Phone-number invites: one invite per member with a phone, so the trip shows up on their
         // phone once they sign in with Google. Written once per member; withdrawn on removal.
         if (cloudBridge != null && cloudBase != null && mergedDocUpdated.joinCode6.length == 6) {
@@ -2958,6 +2068,7 @@ object CloudGroupSyncRepository {
             // v2.3.6 P0: an edit made during this sync was kept locally; make sure the next sync pushes it.
             setGroupPendingCloudPush(ctx, groupId, true)
         } else if (cloudSyncedConfirmed) {
+            setGroupPendingCloudPush(ctx, groupId, false)
             lastConfirmedInSyncEpochByGroup[groupId] = postMergeMs
         }
 
@@ -2982,108 +2093,6 @@ object CloudGroupSyncRepository {
                     mergedRow?.syncStatus != "SYNCED" && currentSettlements[settle.settlementId] == mergedRow
                 }.forEach { settle ->
                     runCatching { dao.insertSettlement(settle) }
-                }
-            }
-        }
-
-        if (restoreMode) {
-            // Mark the ntfy discovery records as fresh instead of re-publishing them now; this phone
-            // refreshes them on the normal schedule (the other members' phones keep them alive meanwhile).
-            if (getLastCodePublishEpoch(ctx, groupId) <= 0L) {
-                setLastCodePublishEpoch(ctx, groupId, postMergeMs)
-            }
-            val seededPhones = HashSet<String>()
-            mergedDocUpdated.members.forEach { m ->
-                val p = PhoneIdentityValidator.extractMemberPhone10(m.userPhone, m.upiId)
-                if (p.length == 10 && seededPhones.add(p) && getLastPushedIndexEpoch(ctx, groupId, p) <= 0L) {
-                    setLastPushedIndexStatus(ctx, groupId, p, "${m.inviteStatus.uppercase()}|${mergedDocUpdated.group.name}")
-                    setLastPushedIndexEpoch(ctx, groupId, p, postMergeMs)
-                }
-            }
-            return mergedDocUpdated
-        }
-
-        // PA-7: Publish / refresh 6-character Join Code pointer on splitmate_v2_code_<CODE6>
-        val lastCodeTs = getLastCodePublishEpoch(ctx, groupId)
-        if (mergedDocUpdated.joinCode6.length == 6 &&
-            (forceIndexPush || (remoteDoc == null && remoteFetchSucceeded) || (postMergeMs - lastCodeTs) >= CODE_POINTER_REFRESH_INTERVAL_MS)
-        ) {
-            val orgMember = mergedDocUpdated.members.firstOrNull {
-                PhoneIdentityValidator.extractMemberPhone10(it.userPhone, it.upiId) == mergedDocUpdated.organizerPhone10
-            } ?: mergedDocUpdated.members.firstOrNull()
-            val pointer = CloudJoinCodeIndexEntry(
-                code6 = mergedDocUpdated.joinCode6,
-                groupId = groupId,
-                groupName = mergedDocUpdated.group.name,
-                organizerName = orgMember?.name ?: localUserName,
-                organizerPhone10 = mergedDocUpdated.organizerPhone10.ifBlank { normLocalPhone },
-                updatedAtEpochMs = postMergeMs
-            )
-            if (pushJoinCodePointer(pointer)) {
-                setLastCodePublishEpoch(ctx, groupId, postMergeMs)
-            }
-        }
-
-        // F3: Delta Phone-Index Push — only push to splitmate_v2_idx_<phone10> on explicit mutations or initial creation
-        val allowIndexNetworkPush = forceIndexPush || hasExplicitMutation || (remoteDoc == null && remoteFetchSucceeded)
-        val pushedPhones = HashSet<String>()
-        mergedDocUpdated.members.forEach { m ->
-            val p = PhoneIdentityValidator.extractMemberPhone10(m.userPhone, m.upiId)
-            if (p.length == 10 && pushedPhones.add(p)) {
-                val statusToken = "${m.inviteStatus.uppercase()}|${mergedDocUpdated.group.name}"
-                val prevToken = getLastPushedIndexStatus(ctx, groupId, p)
-                // v2.3.6: also re-publish when the last push may have expired from the ntfy cache,
-                // otherwise a fresh install / new phone cannot discover its trips.
-                when (
-                    decidePhoneIndexPush(
-                        nowMs = System.currentTimeMillis(),
-                        lastPushedEpochMs = getLastPushedIndexEpoch(ctx, groupId, p),
-                        statusChanged = statusToken != prevToken,
-                        forcePush = forceIndexPush,
-                        networkPushAllowed = allowIndexNetworkPush
-                    )
-                ) {
-                    IndexPushDecision.PUSH -> {
-                        val idxEntry = CloudPhoneGroupIndexEntry(
-                            groupId = mergedDocUpdated.group.groupId,
-                            groupName = mergedDocUpdated.group.name,
-                            inviterName = localUserName,
-                            inviterPhone = normLocalPhone,
-                            inviteStatus = m.inviteStatus,
-                            updatedAtEpochMs = mergedDocUpdated.updatedAtEpochMs
-                        )
-                        if (pushPhoneIndexEntry(idxEntry, p)) {
-                            setLastPushedIndexStatus(ctx, groupId, p, statusToken)
-                            setLastPushedIndexEpoch(ctx, groupId, p, System.currentTimeMillis())
-                        }
-                    }
-                    IndexPushDecision.SEED_TOKEN_ONLY -> {
-                        // Seed local token cache during passive poll so we don't redundantly POST on every poll
-                        setLastPushedIndexStatus(ctx, groupId, p, statusToken)
-                    }
-                    IndexPushDecision.SKIP -> Unit
-                }
-            }
-        }
-
-        // Also push "REMOVED" index entry for newly tombstoned member phones so their devices purge immediately
-        mergedDocUpdated.removedMemberPhones.keys.forEach { remPhone ->
-            val p = PhoneIdentityValidator.normalizeIndianPhone10(remPhone)
-            if (p.length == 10 && p !in pushedPhones) {
-                val statusToken = "REMOVED|${mergedDocUpdated.group.name}"
-                val prevToken = getLastPushedIndexStatus(ctx, groupId, p)
-                if (forceIndexPush || additionalRemovedMemberPhones.containsKey(p) || (allowIndexNetworkPush && statusToken != prevToken)) {
-                    val remEntry = CloudPhoneGroupIndexEntry(
-                        groupId = mergedDocUpdated.group.groupId,
-                        groupName = mergedDocUpdated.group.name,
-                        inviterName = localUserName,
-                        inviterPhone = normLocalPhone,
-                        inviteStatus = "REMOVED",
-                        updatedAtEpochMs = mergedDocUpdated.updatedAtEpochMs
-                    )
-                    if (pushPhoneIndexEntry(remEntry, p)) {
-                        setLastPushedIndexStatus(ctx, groupId, p, statusToken)
-                    }
                 }
             }
         }
@@ -3180,12 +2189,6 @@ object CloudGroupSyncRepository {
                 }
             val localName = localProfile?.name ?: "You"
 
-        if (localProfile != null &&
-            PhoneIdentityValidator.normalizeIndianPhone10(localProfile.userPhone) == normPhone
-        ) {
-            runCatching { refreshUserProfileInCloudIfExpired(localProfile) }
-        }
-
         // Purge untouched demo seed groups (using structured isDemoSeed column)
         if (normPhone.isNotEmpty()) {
             val allGroups = dao.getAllGroups()
@@ -3199,13 +2202,7 @@ object CloudGroupSyncRepository {
 
         var joined = 0
         var pending = 0
-        val aggregatedPresence = mutableMapOf<String, Long>()
-        if (normPhone.length == 10) {
-            aggregatedPresence[normPhone] = System.currentTimeMillis()
-        }
-
-        // rc30: Firebase first. Trips found there (restored or invited) are written to this phone
-        // before the slower ntfy index is even fetched.
+        // Trips found in Firebase (restored or invited) are written to this phone first.
         var cloudRestored = 0
         var cloudInvited = 0
         val syncedCloudGids = HashSet<String>()
@@ -3232,12 +2229,6 @@ object CloudGroupSyncRepository {
                 )
             }.getOrNull() ?: continue
 
-            syncedDoc.memberPresenceByPhone.forEach { (p, ts) ->
-                val normP = PhoneIdentityValidator.normalizeIndianPhone10(p)
-                if (normP.length == 10) {
-                    aggregatedPresence[normP] = max(aggregatedPresence[normP] ?: 0L, ts)
-                }
-            }
             syncedCloudGids.add(cloudGid)
             if (cloudGid in cloudInviteGids) {
                 cloudInvited++
@@ -3252,69 +2243,6 @@ object CloudGroupSyncRepository {
             cloudRestored++
         }
 
-        val uniqueEntries = if (normPhone.length == 10) {
-            val topic = "splitmate_v2_idx_$normPhone"
-            val messages = fetchAllNtfyMessages(topic)
-            val entries = messages.mapNotNull { decodePhoneIndexEntry(it) }
-            entries.groupBy { entry -> entry.groupId }
-                .mapNotNull { (_, list) -> list.maxByOrNull { item -> item.updatedAtEpochMs } }
-        } else {
-            emptyList()
-        }
-
-        for (entry in uniqueEntries) {
-            // Layer 1 of PA-4: If the latest index entry for this phone is REMOVED/LEFT or local tombstone marks phone removed, purge & skip
-            if (entry.inviteStatus.uppercase() in setOf("REMOVED", "LEFT") ||
-                (normPhone.length == 10 && isPhoneRemovedFromGroup(ctx, entry.groupId, normPhone))
-            ) {
-                if (normPhone.length == 10) {
-                    recordLocalTombstones(
-                        context = ctx,
-                        groupId = entry.groupId,
-                        removedMemberPhones = mapOf(normPhone to max(entry.updatedAtEpochMs, System.currentTimeMillis()))
-                    )
-                }
-                dao.deleteGroupCascade(entry.groupId)
-                continue
-            }
-            // Already restored from Firebase above.
-            if (entry.groupId in syncedCloudGids) continue
-
-            val syncedDoc = runCatching {
-                syncGroupWithCloudInternal(
-                    context = ctx,
-                    dao = dao,
-                    groupId = entry.groupId,
-                    localUserPhone10 = normPhone,
-                    localUserName = localName,
-                    additionalTombstones = emptyMap(),
-                    additionalDeletedMemberIds = emptyMap(),
-                    additionalRemovedMemberPhones = emptyMap(),
-                    additionalDeletedSettlementIds = emptyMap(),
-                    forceIndexPush = false,
-                    isLocalMutation = false
-                )
-            }.getOrNull() ?: continue
-
-            syncedDoc.memberPresenceByPhone.forEach { (p, ts) ->
-                val normP = PhoneIdentityValidator.normalizeIndianPhone10(p)
-                if (normP.length == 10) {
-                    aggregatedPresence[normP] = max(aggregatedPresence[normP] ?: 0L, ts)
-                }
-            }
-
-            val members = dao.getMembersForGroup(entry.groupId).withDisplayNames()
-            val myMember = members.find {
-                normPhone.length == 10 && PhoneIdentityValidator.extractMemberPhone10(it.userPhone, it.upiId) == normPhone
-            } ?: members.find { it.isCurrentUser }
-            if (myMember != null) {
-                when (myMember.inviteStatus.uppercase()) {
-                    "JOINED" -> joined++
-                    "PENDING" -> pending++
-                }
-            }
-        }
-
         // Also sync any existing local non-seed groups (including groups joined via 6-char Join Code even if phone index had not arrived yet)
         val remainingLocalGroups = dao.getAllGroups().filter { !it.isDemoSeed }
         for (localGroup in remainingLocalGroups) {
@@ -3322,8 +2250,8 @@ object CloudGroupSyncRepository {
                 dao.deleteGroupCascade(localGroup.groupId)
                 continue
             }
-            if (uniqueEntries.none { it.groupId == localGroup.groupId } && localGroup.groupId !in syncedCloudGids) {
-                val syncedDoc = runCatching {
+            if (localGroup.groupId !in syncedCloudGids) {
+                runCatching {
                     syncGroupWithCloudInternal(
                         context = ctx,
                         dao = dao,
@@ -3339,12 +2267,6 @@ object CloudGroupSyncRepository {
                     )
                 }.getOrNull() ?: continue
 
-                syncedDoc.memberPresenceByPhone.forEach { (p, ts) ->
-                    val normP = PhoneIdentityValidator.normalizeIndianPhone10(p)
-                    if (normP.length == 10) {
-                        aggregatedPresence[normP] = max(aggregatedPresence[normP] ?: 0L, ts)
-                    }
-                }
                 joined++
             }
         }
@@ -3352,7 +2274,6 @@ object CloudGroupSyncRepository {
             return@withLock CloudRestoreSummary(
                 restoredJoinedGroupsCount = joined,
                 discoveredPendingInvitesCount = pending,
-                memberPresenceByPhone = aggregatedPresence,
                 cloudRestoredGroupsCount = cloudRestored,
                 cloudInvitedGroupsCount = cloudInvited
             )

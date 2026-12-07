@@ -79,7 +79,6 @@ class SplitMateV250CloudPhoneInviteTest {
     @Before
     fun setup() {
         CloudGroupSyncRepository.resetInMemoryStateForTests()
-        CloudGroupSyncRepository.ntfyDisabledForTests = true
         CloudGroupSyncRepository.init(context)
         server = FakeCloudServer()
         gatewayA = FakeCloudLedgerGateway(server, uid = "uid_a")
@@ -89,7 +88,6 @@ class SplitMateV250CloudPhoneInviteTest {
     @After
     fun tearDown() {
         CloudGroupSyncRepository.cloudLedger = null
-        CloudGroupSyncRepository.ntfyDisabledForTests = false
         CloudGroupSyncRepository.resetInMemoryStateForTests()
         openDbs.forEach { it.close() }
         openDbs.clear()

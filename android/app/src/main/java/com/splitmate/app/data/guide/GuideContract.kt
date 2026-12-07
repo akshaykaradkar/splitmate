@@ -191,12 +191,6 @@ interface LoopOptimizer {
     fun optimize(start: LatLng, stops: List<Place>): LoopRoute
 }
 
-/** Plan manifest transport over the group's dedicated ntfy plan topic. */
-interface PlanManifestSync {
-    suspend fun publish(groupId: String, manifest: PlanManifest): Boolean
-    suspend fun fetchLatest(groupId: String, sinceMessageId: String?): Pair<PlanManifest, String>?
-}
-
 /** Identified User-Agent required by the Wikimedia User-Agent policy (no PII). */
 object GuideHttp {
     /** v2.4.0: versioned from the build (was a hard-coded "2.3.4" that drifted from versionName). */

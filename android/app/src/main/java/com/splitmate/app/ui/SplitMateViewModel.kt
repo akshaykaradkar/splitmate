@@ -107,18 +107,11 @@ data class SplitMateUiState(
     val openedGroupDetailId: String? = null,
     val returnToGroupDetailId: String? = null,
     val isPhoneVerified: Boolean = false,
-    val pinHash: String = "",
     val avatarStyleId: String = "open-peeps",
     val avatarColorPresetId: String = "Buckwheat",
     val avatarGender: String = "Neutral",
-    val pendingOtpPhone10: String = "",
-    val isOtpChallengeActive: Boolean = false,
-    val otpDeliveryStatusText: String = "",
-    val otpResendAvailableAtEpochMs: Long = 0L,
     val isCloudSyncing: Boolean = false,
     val cloudRestoreSummary: com.splitmate.app.data.CloudRestoreSummary? = null,
-    val discoveredCloudProfile: com.splitmate.app.data.CloudUserProfileRecord? = null,
-    val memberPresenceByPhone: Map<String, Long> = emptyMap(),
     val prefillExpenseTitle: String? = null,
     val account: com.splitmate.app.ui.account.AccountUiState = com.splitmate.app.ui.account.AccountUiState.SignedOut,
     val accountSignInAvailable: Boolean = false,
@@ -131,32 +124,6 @@ data class SplitMateUiState(
 
     val avatarSeed: String
         get() = currentUserSeed
-
-    fun isMemberOnline(member: GroupMemberEntity, nowMs: Long = System.currentTimeMillis()): Boolean {
-        val myPhone10 = com.splitmate.app.data.PhoneIdentityValidator.normalizeIndianPhone10(userPhone)
-        val mPhone10 = com.splitmate.app.data.PhoneIdentityValidator.extractMemberPhone10(member.userPhone, member.upiId)
-        if (myPhone10.length == 10 && mPhone10 == myPhone10) return true
-        if (myPhone10.isEmpty() && member.isCurrentUser && member.memberId.endsWith("_me")) return true
-        if (mPhone10.length != 10) return false
-        return com.splitmate.app.data.CloudGroupSyncRepository.isPhoneOnlineNow(mPhone10, memberPresenceByPhone, nowMs)
-    }
-
-    fun onlineFriendsCount(groupId: String? = null, nowMs: Long = System.currentTimeMillis()): Int {
-        val userPhone10 = com.splitmate.app.data.PhoneIdentityValidator.normalizeIndianPhone10(userPhone)
-        val candidateMembers = if (groupId != null) {
-            members.filter { it.groupId == groupId }
-        } else {
-            members
-        }
-        val friendPhones = candidateMembers
-            .filterNot { it.isCurrentUser }
-            .map { com.splitmate.app.data.PhoneIdentityValidator.extractMemberPhone10(it.userPhone, it.upiId) }
-            .filter { it.length == 10 && it != userPhone10 }
-            .toSet()
-        return friendPhones.count { p ->
-            com.splitmate.app.data.CloudGroupSyncRepository.isPhoneOnlineNow(p, memberPresenceByPhone, nowMs)
-        }
-    }
 
     val pendingInviteGroups: List<ExpenseGroupEntity>
         get() {
@@ -343,9 +310,7 @@ data class ActiveGroupCardUiModel(
     val remainingCount: Int,
     val netBalanceCents: Long,
     val formattedBadgeText: String,
-    val statusPillText: String,
-    val onlineFriendsCount: Int = 0,
-    val memberOnlineFlags: List<Boolean> = emptyList()
+    val statusPillText: String
 )
 
 data class SettlementTransferUiModel(
@@ -480,8 +445,6 @@ class SplitMateViewModel(
                 val pillText = "${groupMembers.size} $memberNoun · $activityDetail"
                 val visibleMembers = groupMembers.take(4)
                 val visibleSeeds = visibleMembers.map { m -> m.avatarSeed }
-                val visibleOnlineFlags = visibleMembers.map { m -> state.isMemberOnline(m, nowMs) }
-                val onlineFriendsInGroup = state.onlineFriendsCount(group.groupId, nowMs)
                 val rem = (groupMembers.size - visibleSeeds.size).coerceAtLeast(0)
 
                 ActiveGroupCardUiModel(
@@ -493,9 +456,7 @@ class SplitMateViewModel(
                     remainingCount = rem,
                     netBalanceCents = myNetCents,
                     formattedBadgeText = badgeText,
-                    statusPillText = pillText,
-                    onlineFriendsCount = onlineFriendsInGroup,
-                    memberOnlineFlags = visibleOnlineFlags
+                    statusPillText = pillText
                 )
             }
         }
@@ -1004,7 +965,6 @@ class SplitMateViewModel(
                     userPhone = initialProfile?.userPhone ?: curr.userPhone,
                     isPhoneVerified = (initialProfile?.isPhoneVerified == true) ||
                         com.splitmate.app.data.PhoneIdentityValidator.normalizeIndianPhone10(initialProfile?.userPhone.orEmpty()).length == 10,
-                    pinHash = initialProfile?.pinHash ?: curr.pinHash,
                     avatarStyleId = initDesc.styleId,
                     avatarColorPresetId = initDesc.presetId,
                     avatarGender = initDesc.gender,
@@ -1069,7 +1029,6 @@ class SplitMateViewModel(
                                 userUpiId = profile.upiId,
                                 userPhone = profile.userPhone,
                                 isPhoneVerified = profile.isPhoneVerified || profPhone10.length == 10,
-                                pinHash = profile.pinHash,
                                 avatarStyleId = pDesc.styleId,
                                 avatarColorPresetId = pDesc.presetId,
                                 avatarGender = pDesc.gender,
@@ -1178,7 +1137,6 @@ class SplitMateViewModel(
             upiId = resolvedUpi,
             userPhone = cleanPhone,
             isPhoneVerified = resolvedVerified,
-            pinHash = currentState.pinHash,
             isDarkTheme = currentState.isDarkTheme
         )
 
@@ -1253,11 +1211,6 @@ class SplitMateViewModel(
             }
             if (cleanPhone.length == 10 && d != null) {
                 runCatching {
-                    com.splitmate.app.data.CloudGroupSyncRepository.pushUserProfileToCloud(
-                        profile = profile,
-                        avatarStyle = parsedAvatar.styleId,
-                        avatarColorPreset = parsedAvatar.presetId
-                    )
                     val summary = com.splitmate.app.data.CloudGroupSyncRepository.restoreAndSyncAllForVerifiedPhone(
                         context = null,
                         dao = d,
@@ -1996,7 +1949,6 @@ class SplitMateViewModel(
         var resolvedStyleId = "open-peeps"
         var resolvedPresetId = "Buckwheat"
         var resolvedIsPhoneVerified = false
-        var resolvedPinHash = ""
         var updatedCurrentUserMembers = emptyList<GroupMemberEntity>()
 
         _uiState.update { state ->
@@ -2038,7 +1990,6 @@ class SplitMateViewModel(
             resolvedStyleId = parsedArg.styleId
             resolvedPresetId = parsedArg.presetId
             resolvedIsPhoneVerified = state.isPhoneVerified
-            resolvedPinHash = state.pinHash
 
             val updatedMembers = state.members.map { m ->
                 if (isTrueDeviceOwnerMember(m, cleanPhone, state.userPhone)) {
@@ -2079,7 +2030,7 @@ class SplitMateViewModel(
                 upiId = resolvedUpi,
                 userPhone = cleanPhone,
                 isPhoneVerified = existingProfile?.isPhoneVerified ?: resolvedIsPhoneVerified,
-                pinHash = existingProfile?.pinHash ?: resolvedPinHash,
+                pinHash = existingProfile?.pinHash.orEmpty(),
                 isDarkTheme = resolvedDark,
                 createdAt = existingProfile?.createdAt ?: System.currentTimeMillis()
             )
@@ -2087,11 +2038,6 @@ class SplitMateViewModel(
             if (updatedCurrentUserMembers.isNotEmpty()) {
                 dao?.insertMembers(updatedCurrentUserMembers)
             }
-            com.splitmate.app.data.CloudGroupSyncRepository.pushUserProfileToCloud(
-                profile = profileEntity,
-                avatarStyle = resolvedStyleId,
-                avatarColorPreset = resolvedPresetId
-            )
             syncAllGroupsWithCloud(null)
         }
     }
@@ -2142,16 +2088,6 @@ class SplitMateViewModel(
             val resolvedSeed = profile?.avatarSeed ?: curr.currentUserSeed
             val resolvedPhone10 = com.splitmate.app.data.PhoneIdentityValidator.normalizeIndianPhone10(profile?.userPhone ?: curr.userPhone)
             val syncedAllMembers = syncLocalOwnerAvatarSeeds(allMembers, resolvedSeed, resolvedPhone10)
-            val mergedPresence = if (summary != null && summary.memberPresenceByPhone.isNotEmpty()) {
-                val combined = curr.memberPresenceByPhone.toMutableMap()
-                summary.memberPresenceByPhone.forEach { (phone, ts) ->
-                    val prev = combined[phone] ?: 0L
-                    if (ts > prev) combined[phone] = ts
-                }
-                combined
-            } else {
-                curr.memberPresenceByPhone
-            }
             curr.copy(
                 hasRegisteredProfile = (profile != null && profile.name.isNotBlank()) || curr.hasRegisteredProfile,
                 currentUserName = profile?.name?.let(PersonNames::display) ?: curr.currentUserName,
@@ -2159,7 +2095,6 @@ class SplitMateViewModel(
                 userUpiId = profile?.upiId ?: curr.userUpiId,
                 userPhone = profile?.userPhone ?: curr.userPhone,
                 isPhoneVerified = (profile?.isPhoneVerified ?: curr.isPhoneVerified) || resolvedPhone10.length == 10,
-                pinHash = profile?.pinHash ?: curr.pinHash,
                 avatarStyleId = pDesc.styleId,
                 avatarColorPresetId = pDesc.presetId,
                 avatarGender = pDesc.gender,
@@ -2171,506 +2106,8 @@ class SplitMateViewModel(
                 settlements = allSettlements,
                 isCloudSyncing = false,
                 cloudRestoreSummary = summary ?: curr.cloudRestoreSummary,
-                memberPresenceByPhone = mergedPresence,
                 statusBannerMessage = statusMsg ?: curr.statusBannerMessage
             )
-        }
-    }
-
-    fun lookupCloudProfileForPhone(
-        rawPhone: String,
-        onFound: (com.splitmate.app.data.CloudUserProfileRecord?) -> Unit = {}
-    ) {
-        val phone10 = com.splitmate.app.data.PhoneIdentityValidator.normalizeIndianPhone10(rawPhone)
-        if (!com.splitmate.app.data.PhoneIdentityValidator.isValidIndianMobile10(phone10)) {
-            _uiState.update { it.copy(discoveredCloudProfile = null) }
-            onFound(null)
-            return
-        }
-        if (dao == null) {
-            onFound(_uiState.value.discoveredCloudProfile)
-            return
-        }
-        viewModelScope.launch(ioDispatcher) {
-            val record = com.splitmate.app.data.CloudGroupSyncRepository.fetchUserProfileFromCloud(phone10)
-            _uiState.update { it.copy(discoveredCloudProfile = record) }
-            dispatchOnMain { onFound(record) }
-        }
-    }
-
-    fun requestPhoneOtp(
-        context: android.content.Context?,
-        rawPhone: String
-    ): com.splitmate.app.data.OtpDispatchResult? {
-        val res = com.splitmate.app.data.PhoneOtpAuthManager.sendOtp(context, rawPhone) { deliveryMsg ->
-            _uiState.update {
-                it.copy(
-                    otpDeliveryStatusText = deliveryMsg,
-                    statusBannerMessage = deliveryMsg
-                )
-            }
-        }
-        if (res != null) {
-            _uiState.update {
-                it.copy(
-                    pendingOtpPhone10 = res.phone10,
-                    isOtpChallengeActive = true,
-                    otpDeliveryStatusText = res.statusMessage,
-                    otpResendAvailableAtEpochMs = res.resendAvailableAtEpochMs,
-                    statusBannerMessage = res.statusMessage
-                )
-            }
-            lookupCloudProfileForPhone(res.phone10)
-        } else {
-            _uiState.update {
-                it.copy(statusBannerMessage = "Enter a valid 10-digit Indian mobile number")
-            }
-        }
-        return res
-    }
-
-    fun verifyPinAndRestoreCloud(
-        context: android.content.Context?,
-        rawPhone: String,
-        enteredPin4: String = "",
-        fallbackUserName: String = "",
-        fallbackUpiId: String = "",
-        avatarStyleId: String = "open-peeps",
-        avatarColorPresetId: String = "Buckwheat",
-        avatarGender: String = "",
-        customSeedKey: String = "",
-        preferLocalAvatarChoice: Boolean = false,
-        onResult: (Boolean, String) -> Unit = { _, _ -> }
-    ) {
-        com.splitmate.app.data.CloudGroupSyncRepository.init(context)
-        val phone10 = com.splitmate.app.data.PhoneIdentityValidator.normalizeIndianPhone10(rawPhone)
-        if (!com.splitmate.app.data.PhoneIdentityValidator.isValidIndianMobile10(phone10)) {
-            onResult(false, "Enter a valid 10-digit Indian mobile number")
-            return
-        }
-        val cleanPin4 = enteredPin4.trim()
-        if (cleanPin4.isNotEmpty() && (cleanPin4.length != 4 || !cleanPin4.all { it.isDigit() })) {
-            onResult(false, "Enter your 4-digit Security PIN")
-            return
-        }
-        _uiState.update { it.copy(isCloudSyncing = true) }
-        viewModelScope.launch(ioDispatcher) {
-            val localProfile = dao?.getUserProfile()
-            val cachedRemoteProfile = _uiState.value.discoveredCloudProfile?.takeIf { it.phone10 == phone10 }
-            val localStatePinHash = _uiState.value.pinHash.takeIf {
-                it.isNotBlank() && com.splitmate.app.data.PhoneIdentityValidator.normalizeIndianPhone10(_uiState.value.userPhone) == phone10
-            }
-            val remoteProfile = cachedRemoteProfile ?: if (dao != null) {
-                com.splitmate.app.data.CloudGroupSyncRepository.fetchUserProfileFromCloud(phone10)
-            } else {
-                null
-            }
-            val expectedPinHash = remoteProfile?.pinHash?.takeIf { it.isNotBlank() }
-                ?: localProfile?.pinHash?.takeIf { it.isNotBlank() && com.splitmate.app.data.PhoneIdentityValidator.normalizeIndianPhone10(localProfile.userPhone) == phone10 }
-                ?: localStatePinHash.orEmpty()
-
-            val hasExisting4DigitPin = expectedPinHash.isNotBlank() &&
-                com.splitmate.app.data.PhoneOtpAuthManager.is4DigitPinHash(phone10, expectedPinHash)
-
-            val finalPinHash = if (hasExisting4DigitPin) {
-                if (cleanPin4.length != 4) {
-                    val errMsg = "Enter your 4-digit Security PIN"
-                    _uiState.update { it.copy(isCloudSyncing = false, statusBannerMessage = errMsg) }
-                    dispatchOnMain { onResult(false, errMsg) }
-                    return@launch
-                }
-                val pinValid = com.splitmate.app.data.PhoneOtpAuthManager.verifyPin(phone10, cleanPin4, expectedPinHash)
-                if (!pinValid) {
-                    val errMsg = "Incorrect 4-digit Security PIN for +91 $phone10."
-                    _uiState.update { it.copy(isCloudSyncing = false, statusBannerMessage = errMsg) }
-                    dispatchOnMain { onResult(false, errMsg) }
-                    return@launch
-                }
-                expectedPinHash
-            } else if (cleanPin4.length == 4) {
-                // Brand-new account or upgrading a legacy pre-PIN profile to a 4-digit Security PIN
-                com.splitmate.app.data.PhoneOtpAuthManager.hashPin(phone10, cleanPin4)
-            } else {
-                // PIN is optional during initial registration when no 4-digit PIN exists yet
-                expectedPinHash.ifBlank {
-                    com.splitmate.app.data.PhoneOtpAuthManager.getOrCreateDeviceOwnershipToken(context, phone10)
-                }
-            }
-
-            val resolvedName = (
-                if (preferLocalAvatarChoice && fallbackUserName.trim().isNotBlank() && fallbackUserName.trim() != "Explorer") {
-                    fallbackUserName.trim()
-                } else {
-                    remoteProfile?.name?.takeIf { it.isNotBlank() && it != "Explorer" }
-                        ?: fallbackUserName.trim().takeIf { it.isNotBlank() }
-                        ?: localProfile?.name?.takeIf { it.isNotBlank() }
-                        ?: "Explorer"
-                }
-            ).replace("|", " ").trim()
-
-            val explicitGender = if (avatarGender.isNotBlank()) {
-                com.splitmate.app.ui.AvatarGender.fromId(avatarGender).id
-            } else {
-                _uiState.value.avatarGender
-            }
-
-            val updatedSeed = if (preferLocalAvatarChoice || remoteProfile?.avatarSeed.isNullOrBlank()) {
-                val resolvedSeedKey = customSeedKey.replace("|", " ").trim().ifBlank { resolvedName }
-                val resolvedStyle = avatarStyleId.ifBlank { "open-peeps" }
-                val resolvedPreset = avatarColorPresetId.ifBlank { "PastelWall" }
-                encodeCanonicalAvatarSeed(
-                    seedKey = resolvedSeedKey,
-                    gender = explicitGender,
-                    styleId = resolvedStyle,
-                    presetId = resolvedPreset
-                )
-            } else {
-                val resolvedStyle = remoteProfile?.avatarStyle?.takeIf { it.isNotBlank() } ?: avatarStyleId
-                val resolvedPreset = remoteProfile?.avatarColorPreset?.takeIf { it.isNotBlank() } ?: avatarColorPresetId
-                val parsedRemoteAvatar = parseAvatarDescriptorFromSeed(
-                    seed = remoteProfile?.avatarSeed?.takeIf { it.isNotBlank() }
-                        ?: localProfile?.avatarSeed.orEmpty(),
-                    defaultSeedKey = resolvedName,
-                    defaultStyle = resolvedStyle,
-                    defaultPreset = resolvedPreset,
-                    defaultGender = explicitGender
-                )
-                encodeCanonicalAvatarSeed(
-                    seedKey = parsedRemoteAvatar.seedKey.ifBlank { resolvedName },
-                    gender = parsedRemoteAvatar.gender,
-                    styleId = parsedRemoteAvatar.styleId,
-                    presetId = parsedRemoteAvatar.presetId
-                )
-            }
-
-            val finalAvatarDesc = parseAvatarDescriptorFromSeed(
-                seed = updatedSeed,
-                defaultSeedKey = resolvedName,
-                defaultStyle = avatarStyleId,
-                defaultPreset = avatarColorPresetId,
-                defaultGender = explicitGender
-            )
-
-            val resolvedUpi = remoteProfile?.upiVpa?.takeIf { it.isNotBlank() }
-                ?: fallbackUpiId.trim().takeIf { it.isNotBlank() }
-                ?: "$phone10@upi"
-
-            val statusText = if (hasExisting4DigitPin) {
-                "Welcome back $resolvedName (+91 $phone10)"
-            } else {
-                "Verified +91 $phone10 with 4-digit Security PIN"
-            }
-
-            val d = dao
-            if (d != null) {
-                val profileEntity = UserProfileEntity(
-                    profileId = "me",
-                    name = resolvedName,
-                    avatarSeed = updatedSeed,
-                    countryName = localProfile?.countryName ?: _uiState.value.currentUserCountry,
-                    currencyCode = "INR",
-                    currencySymbol = "₹",
-                    upiId = resolvedUpi,
-                    userPhone = phone10,
-                    isPhoneVerified = true,
-                    pinHash = finalPinHash,
-                    isDarkTheme = localProfile?.isDarkTheme ?: _uiState.value.isDarkTheme,
-                    createdAt = localProfile?.createdAt ?: System.currentTimeMillis()
-                )
-                d.upsertUserProfile(profileEntity)
-                com.splitmate.app.data.CloudGroupSyncRepository.pushUserProfileToCloud(
-                    profile = profileEntity,
-                    avatarStyle = finalAvatarDesc.styleId,
-                    avatarColorPreset = finalAvatarDesc.presetId
-                )
-                val summary = com.splitmate.app.data.CloudGroupSyncRepository.restoreAndSyncAllForVerifiedPhone(
-                    context = context,
-                    dao = d,
-                    phone10 = phone10
-                )
-                val postSyncMembersToUpdate = d.getAllGroups().flatMap { g ->
-                    d.getMembersForGroup(g.groupId).withDisplayNames().mapNotNull { m ->
-                        if (isTrueDeviceOwnerMember(m, phone10, localProfile?.userPhone.orEmpty())) {
-                            m.copy(name = PersonNames.display(resolvedName), avatarSeed = updatedSeed, upiId = resolvedUpi, userPhone = phone10, isCurrentUser = true)
-                        } else null
-                    }
-                }
-                if (postSyncMembersToUpdate.isNotEmpty()) {
-                    d.insertMembers(postSyncMembersToUpdate)
-                }
-                refreshStateFromDaoSnapshot(
-                    d = d,
-                    summary = summary,
-                    statusMsg = statusText
-                )
-            } else {
-                _uiState.update { curr ->
-                    val updatedMembers = curr.members.map { m ->
-                        if (isTrueDeviceOwnerMember(m, phone10, curr.userPhone)) {
-                            m.copy(name = PersonNames.display(resolvedName), avatarSeed = updatedSeed, upiId = resolvedUpi, userPhone = phone10, isCurrentUser = true)
-                        } else m
-                    }
-                    curr.copy(
-                        hasRegisteredProfile = true,
-                        justFinishedSetup = true,
-                        currentUserName = PersonNames.display(resolvedName),
-                        currentUserSeed = updatedSeed,
-                        userUpiId = resolvedUpi,
-                        userPhone = phone10,
-                        isPhoneVerified = true,
-                        pinHash = finalPinHash,
-                        avatarStyleId = finalAvatarDesc.styleId,
-                        avatarColorPresetId = finalAvatarDesc.presetId,
-                        avatarGender = finalAvatarDesc.gender,
-                        members = updatedMembers,
-                        isCloudSyncing = false,
-                        statusBannerMessage = statusText
-                    )
-                }
-            }
-            dispatchOnMain {
-                onResult(true, statusText)
-            }
-        }
-    }
-
-    fun verifyPhoneOtpAndSyncCloud(
-        context: android.content.Context?,
-        rawPhone: String,
-        enteredOtp: String,
-        userName: String,
-        upiId: String,
-        avatarStyleId: String = "open-peeps",
-        avatarColorPresetId: String = "Buckwheat",
-        optionalPin4: String = "",
-        avatarGender: String = "",
-        customSeedKey: String = "",
-        onResult: (Boolean, String) -> Unit = { _, _ -> }
-    ) {
-        val verified = com.splitmate.app.data.PhoneOtpAuthManager.verifyOtp(context, rawPhone, enteredOtp)
-        if (!verified) {
-            val errMsg = "Invalid or expired verification code"
-            _uiState.update { it.copy(statusBannerMessage = errMsg) }
-            onResult(false, errMsg)
-            return
-        }
-
-        val phone10 = com.splitmate.app.data.PhoneIdentityValidator.normalizeIndianPhone10(rawPhone)
-        val newPinHash = if (optionalPin4.trim().length >= 4) {
-            com.splitmate.app.data.PhoneOtpAuthManager.hashPin(phone10, optionalPin4)
-        } else {
-            com.splitmate.app.data.PhoneOtpAuthManager.getOrCreateDeviceOwnershipToken(context, phone10)
-        }
-        val typedName = userName.replace("|", " ").trim()
-        val cleanName = typedName.ifEmpty {
-            _uiState.value.discoveredCloudProfile?.name?.takeIf { it.isNotBlank() }
-                ?: _uiState.value.currentUserName.ifEmpty { "Explorer" }
-        }.replace("|", " ").trim()
-        val cleanHandle = cleanName.lowercase(Locale.US).replace(Regex("[^a-z0-9]"), "").ifEmpty { "explorer" }
-        val cleanUpi = upiId.trim().ifEmpty {
-            _uiState.value.discoveredCloudProfile?.upiVpa?.takeIf { it.isNotBlank() }
-                ?: _uiState.value.userUpiId.ifEmpty {
-                    if (phone10.length == 10) "${phone10}@upi" else "${cleanHandle}@okaxis"
-                }
-        }
-        val resolvedGender = normalizeAvatarGenderToken(
-            raw = avatarGender.ifBlank { _uiState.value.avatarGender },
-            fallback = _uiState.value.avatarGender
-        )
-        val resolvedSeedKey = customSeedKey.replace("|", " ").trim().ifEmpty { cleanName }
-        val updatedSeed = encodeCanonicalAvatarSeed(
-            seedKey = resolvedSeedKey,
-            gender = resolvedGender,
-            styleId = avatarStyleId,
-            presetId = avatarColorPresetId
-        )
-        var updatedCurrentUserMembers = emptyList<GroupMemberEntity>()
-
-        _uiState.update { state ->
-            val updatedMembers = state.members.map { m ->
-                if (isTrueDeviceOwnerMember(m, phone10, state.userPhone)) {
-                    m.copy(
-                        name = cleanName,
-                        avatarSeed = updatedSeed,
-                        upiId = cleanUpi,
-                        userPhone = phone10,
-                        isCurrentUser = true
-                    )
-                } else {
-                    m
-                }
-            }
-            updatedCurrentUserMembers = updatedMembers.filter { isTrueDeviceOwnerMember(it, phone10, state.userPhone) }
-            state.copy(
-                hasRegisteredProfile = true,
-                justFinishedSetup = true,
-                currentUserName = PersonNames.display(cleanName),
-                currentUserSeed = updatedSeed,
-                userUpiId = cleanUpi,
-                userPhone = phone10,
-                isPhoneVerified = true,
-                pinHash = newPinHash.ifEmpty { state.discoveredCloudProfile?.pinHash ?: state.pinHash },
-                avatarStyleId = avatarStyleId,
-                avatarColorPresetId = avatarColorPresetId,
-                avatarGender = resolvedGender,
-                isOtpChallengeActive = false,
-                otpDeliveryStatusText = "",
-                otpResendAvailableAtEpochMs = 0L,
-                isCloudSyncing = true,
-                members = updatedMembers,
-                statusBannerMessage = "Verified +91 $phone10"
-            )
-        }
-
-        val d = dao
-        if (d == null) {
-            _uiState.update { curr ->
-                val remainingGroups = curr.groups.filterNot { g ->
-                    g.isDemoSeed && curr.expenses.count { it.groupId == g.groupId } <= 3
-                }
-                val remainingGroupIds = remainingGroups.map { it.groupId }.toSet()
-                curr.copy(
-                    groups = remainingGroups,
-                    members = curr.members.filter { remainingGroupIds.contains(it.groupId) },
-                    expenses = curr.expenses.filter { remainingGroupIds.contains(it.groupId) },
-                    isCloudSyncing = false,
-                    cloudRestoreSummary = com.splitmate.app.data.CloudRestoreSummary(
-                        restoredJoinedGroupsCount = remainingGroups.size,
-                        discoveredPendingInvitesCount = 0
-                    )
-                )
-            }
-            onResult(true, "Verified +91 $phone10")
-            return
-        }
-
-        viewModelScope.launch(ioDispatcher) {
-            val remoteProfile = _uiState.value.discoveredCloudProfile?.takeIf { it.phone10 == phone10 }
-                ?: com.splitmate.app.data.CloudGroupSyncRepository.fetchUserProfileFromCloud(phone10)
-            val existingProfile = d.getUserProfile()
-            val effectiveName = (if (typedName.isNotEmpty() && typedName != "Explorer") {
-                typedName
-            } else {
-                remoteProfile?.name?.takeIf { it.isNotBlank() } ?: cleanName
-            }).replace("|", " ").trim()
-            val effectiveStyle = avatarStyleId.takeIf { it.isNotBlank() }
-                ?: remoteProfile?.avatarStyle?.takeIf { it.isNotBlank() }
-                ?: "open-peeps"
-            val effectivePreset = avatarColorPresetId.takeIf { it.isNotBlank() }
-                ?: remoteProfile?.avatarColorPreset?.takeIf { it.isNotBlank() }
-                ?: "PastelWall"
-            val parsedRemoteAvatar = if (remoteProfile != null && remoteProfile.avatarSeed.isNotBlank()) {
-                parseAvatarDescriptorFromSeed(
-                    seed = remoteProfile.avatarSeed,
-                    defaultSeedKey = effectiveName,
-                    defaultStyle = effectiveStyle,
-                    defaultPreset = effectivePreset,
-                    defaultGender = resolvedGender
-                )
-            } else null
-            val effectiveGender = if (avatarGender.isNotBlank() || parsedRemoteAvatar == null) {
-                resolvedGender
-            } else {
-                parsedRemoteAvatar.gender
-            }
-            val effectiveSeedKey = when {
-                customSeedKey.isNotBlank() -> customSeedKey.replace("|", " ").trim()
-                parsedRemoteAvatar != null && parsedRemoteAvatar.seedKey != remoteProfile?.name -> parsedRemoteAvatar.seedKey
-                else -> effectiveName
-            }
-            val effectiveUpi = if (upiId.trim().isNotEmpty()) {
-                upiId.trim()
-            } else {
-                remoteProfile?.upiVpa?.takeIf { it.isNotBlank() } ?: cleanUpi
-            }
-            val effectivePinHash = when {
-                optionalPin4.trim().length >= 4 && newPinHash.isNotEmpty() -> newPinHash
-                !remoteProfile?.pinHash.isNullOrBlank() -> remoteProfile!!.pinHash
-                !existingProfile?.pinHash.isNullOrBlank() -> existingProfile!!.pinHash
-                newPinHash.isNotEmpty() -> newPinHash
-                else -> ""
-            }
-            val effectiveSeed = encodeCanonicalAvatarSeed(
-                seedKey = effectiveSeedKey,
-                gender = effectiveGender,
-                styleId = effectiveStyle,
-                presetId = effectivePreset
-            )
-
-            val profileEntity = UserProfileEntity(
-                profileId = "me",
-                name = effectiveName,
-                avatarSeed = effectiveSeed,
-                countryName = existingProfile?.countryName ?: _uiState.value.currentUserCountry,
-                currencyCode = "INR",
-                currencySymbol = "₹",
-                upiId = effectiveUpi,
-                userPhone = phone10,
-                isPhoneVerified = true,
-                pinHash = effectivePinHash,
-                isDarkTheme = existingProfile?.isDarkTheme ?: _uiState.value.isDarkTheme,
-                createdAt = existingProfile?.createdAt ?: System.currentTimeMillis()
-            )
-            d.upsertUserProfile(profileEntity)
-            if (updatedCurrentUserMembers.isNotEmpty()) {
-                d.insertMembers(updatedCurrentUserMembers.map {
-                    it.copy(name = PersonNames.display(effectiveName), avatarSeed = effectiveSeed, upiId = effectiveUpi, userPhone = phone10)
-                })
-            }
-            com.splitmate.app.data.CloudGroupSyncRepository.pushUserProfileToCloud(
-                profile = profileEntity,
-                avatarStyle = effectiveStyle,
-                avatarColorPreset = effectivePreset
-            )
-            val summary = com.splitmate.app.data.CloudGroupSyncRepository.restoreAndSyncAllForVerifiedPhone(
-                context = context,
-                dao = d,
-                phone10 = phone10
-            )
-            val postSyncMembersToUpdate = d.getAllGroups().flatMap { g ->
-                d.getMembersForGroup(g.groupId).withDisplayNames().mapNotNull { m ->
-                    if (isTrueDeviceOwnerMember(m, phone10, existingProfile?.userPhone.orEmpty())) {
-                        m.copy(name = PersonNames.display(effectiveName), avatarSeed = effectiveSeed, upiId = effectiveUpi, userPhone = phone10, isCurrentUser = true)
-                    } else null
-                }
-            }
-            if (postSyncMembersToUpdate.isNotEmpty()) {
-                d.insertMembers(postSyncMembersToUpdate)
-            }
-            refreshStateFromDaoSnapshot(
-                d = d,
-                summary = summary,
-                statusMsg = "Verified +91 $phone10"
-            )
-            dispatchOnMain {
-                onResult(true, "Verified +91 $phone10")
-            }
-        }
-    }
-
-    fun resetPinAfterOtpVerified(phone10: String, newPin4: String) {
-        val normPhone = com.splitmate.app.data.PhoneIdentityValidator.normalizeIndianPhone10(phone10)
-            .ifEmpty { com.splitmate.app.data.PhoneIdentityValidator.normalizeIndianPhone10(_uiState.value.userPhone) }
-        if (normPhone.isEmpty()) return
-        val newPinHash = com.splitmate.app.data.PhoneOtpAuthManager.hashPin(normPhone, newPin4)
-        _uiState.update {
-            it.copy(
-                pinHash = newPinHash,
-                statusBannerMessage = "4-digit recovery PIN updated"
-            )
-        }
-        viewModelScope.launch(ioDispatcher) {
-            val d = dao ?: return@launch
-            val existing = d.getUserProfile()
-            if (existing != null) {
-                val updated = existing.copy(pinHash = newPinHash)
-                d.upsertUserProfile(updated)
-                com.splitmate.app.data.CloudGroupSyncRepository.pushUserProfileToCloud(
-                    profile = updated,
-                    avatarStyle = _uiState.value.avatarStyleId,
-                    avatarColorPreset = _uiState.value.avatarColorPresetId
-                )
-            }
         }
     }
 
@@ -2703,7 +2140,7 @@ class SplitMateViewModel(
         viewModelScope.launch(ioDispatcher) {
             runCatching {
                 val phone10 = resolveEffectiveUserPhone10(d)
-                val syncedDoc = com.splitmate.app.data.CloudGroupSyncRepository.syncGroupWithCloud(
+                com.splitmate.app.data.CloudGroupSyncRepository.syncGroupWithCloud(
                     context = context,
                     dao = d,
                     groupId = targetGroupId,
@@ -2712,16 +2149,9 @@ class SplitMateViewModel(
                     forceIndexPush = !silent,
                     isLocalMutation = false
                 )
-                val presenceSummary = if (syncedDoc != null) {
-                    com.splitmate.app.data.CloudRestoreSummary(
-                        restoredJoinedGroupsCount = 1,
-                        discoveredPendingInvitesCount = 0,
-                        memberPresenceByPhone = syncedDoc.memberPresenceByPhone
-                    )
-                } else null
                 refreshStateFromDaoSnapshot(
                     d = d,
-                    summary = presenceSummary,
+                    summary = null,
                     statusMsg = if (!silent) "Synced latest trip expenses & balances" else null
                 )
             }.onFailure {
@@ -2812,25 +2242,6 @@ class SplitMateViewModel(
             if (wasOffline || _uiState.value.expenses.any { it.syncStatus == "PENDING" } || _uiState.value.settlements.any { it.syncStatus == "PENDING" }) {
                 performSilentAutoCloudSync(context)
             }
-        }
-    }
-
-    /**
-     * Triggered in < 1 second whenever a live `ntfy.sh` message event arrives on any of the user's
-     * active group topics or phone index topic.
-     */
-    fun handleLiveCloudTopicEvent(
-        context: android.content.Context?,
-        changedTopic: String
-    ) {
-        if (changedTopic.isBlank() || !_uiState.value.hasRegisteredProfile) return
-        val matchedGroup = _uiState.value.groups.firstOrNull { g ->
-            com.splitmate.app.data.CloudGroupSyncRepository.groupTopicForGroupId(g.groupId) == changedTopic
-        }
-        if (matchedGroup != null) {
-            syncActiveGroupNow(context = context, groupId = matchedGroup.groupId, silent = true)
-        } else {
-            performSilentAutoCloudSync(context)
         }
     }
 
@@ -4435,7 +3846,7 @@ class SplitMateViewModel(
             return
         }
 
-        // 4. Cloud lookup via splitmate_v2_code_<CODE6>
+        // 4. Look the code up in Firebase
         val d = dao
         if (d == null) {
             val msg = "Trip code $normCode6 not found locally while offline"
@@ -4461,7 +3872,12 @@ class SplitMateViewModel(
                 openGroupDetail(joinedDoc.group.groupId)
                 dispatchOnMain { onResult(true, msg) }
             } else {
-                val errMsg = "Could not find an active trip for code ${com.splitmate.app.data.CloudGroupSyncRepository.formatJoinCode6(normCode6)}"
+                // rc34: codes are looked up in Firebase, which needs Google sign-in.
+                val errMsg = if (_uiState.value.account !is com.splitmate.app.ui.account.AccountUiState.SignedIn) {
+                    "Sign in with Google in Settings to join a trip with a code"
+                } else {
+                    "Could not find an active trip for code ${com.splitmate.app.data.CloudGroupSyncRepository.formatJoinCode6(normCode6)}"
+                }
                 _uiState.update { it.copy(isCloudSyncing = false, statusBannerMessage = errMsg) }
                 dispatchOnMain { onResult(false, errMsg) }
             }

@@ -9,7 +9,7 @@ import com.splitmate.app.data.guide.content.GuideContentException
 import com.splitmate.app.data.guide.loop.NominatimGeocoder
 import com.splitmate.app.data.guide.nav.MapsHandoff
 import com.splitmate.app.data.guide.nav.TravelMode
-import com.splitmate.app.data.guide.sync.NtfyPlanMessage
+import com.splitmate.app.data.guide.sync.PlanSyncMessage
 import com.splitmate.app.guide.vm.GuideVmFixtures.DAY
 import com.splitmate.app.guide.vm.GuideVmFixtures.GROUP
 import com.splitmate.app.guide.vm.GuideVmFixtures.HAMPI_CENTER
@@ -601,7 +601,7 @@ class TripGuideViewModelTest {
 
     @Test
     fun `a destination set by another member opens at the group's pinned revision`() = runTest(dispatcher) {
-        g.transport.inbox = listOf(NtfyPlanMessage(manifest(rev = REV_2), "msgA1", NOW / 1000))
+        g.transport.inbox = listOf(PlanSyncMessage(manifest(rev = REV_2), "msgA1", NOW / 1000))
         val vm = newVm()
         advanceUntilIdle()
         assertEquals(GuidePhase.Ready, vm.s.phase)

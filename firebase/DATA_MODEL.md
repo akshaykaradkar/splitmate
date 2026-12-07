@@ -1,6 +1,6 @@
-# SplitMate Firestore Data Model (Step 4)
+# SplitMate Firestore Data Model (Step 6)
 
-All monetary amounts are stored as integer paise (`int` / `Long`). Every write stamps `updatedAt` (or `claimedAt`) with Firestore `serverTimestamp()`. In Step 4, Firestore runs in parallel with the existing `ntfy.sh` relay (dual transport) and supports full trip restore, join-by-code, join-code backfill, and leaving/removal.
+All monetary amounts are stored as integer paise (`int` / `Long`). Every write stamps `updatedAt` (or `claimedAt`) with Firestore `serverTimestamp()`. Since Step 6 (rc34) Firestore is the only sync: the old `ntfy.sh` relay, the online-presence heartbeat and the phone + PIN sign-in are removed. A phone that is not signed in with Google keeps everything locally and uploads it after sign-in. Firestore supports full trip restore, join-by-code, join-code backfill, and leaving/removal.
 
 ## Top-level collections
 
@@ -43,7 +43,7 @@ When signed in, each non-demo local group automatically attaches to `groups/{gid
 
 Additional Step 4 flows:
 - **Restore on new phone / reinstall:** Queries `groups` where `memberUids array-contains uid`, skipping trips where the user is in `leftUids` (or a single-member trip with the legacy `closed == true`) and any group in the local pending-leave queue. The background sync runs this query at most every 15 minutes; sign-in, a manual sync and a new invite run it at once. Discovered trips not yet on the phone are attached in join-only mode (`tryJoin` only, never `tryCreate`) and synced into Room if not locally tombstoned as removed.
-- **Join by code:** Looks up `joinCodes/{code6}` in Firestore when no `ntfy` code pointer exists, joins the resolved `groups/{gid}` in join-only mode, and pulls the Firestore snapshot into the local merge.
+- **Join by code:** Looks up `joinCodes/{code6}` in Firestore (needs Google sign-in), joins the resolved `groups/{gid}` in join-only mode, and pulls the Firestore snapshot into the local merge.
 - **Leave / organizer removal:** Persists a per-UID pending-leave entry (`pendingLeave|{uid}`), detaches listeners, and removes `uid` from `groups/{gid}.memberUids` and `organizerUids` with `arrayRemove` (promoting remaining members if `uid` was the last organizer, or adding `uid` to `leftUids` if `uid` was the sole member). Retries offline leaves automatically on subsequent sync updates.
 - **Phone-number invites (Step 4b):**
   - *Claim:* after Google sign-in, the phone creates `phoneClaims/{phone10}` with its `uid` (first account wins; the number is self-declared, not SMS-verified). When the number changes, the old claim is released. If another account already holds the number, no invites arrive and Settings says so.

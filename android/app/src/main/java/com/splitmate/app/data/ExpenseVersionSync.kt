@@ -80,7 +80,7 @@ object ExpenseVersionSync {
         )
     }
 
-    /** Member ids, amounts and hashes only: never phone numbers (ntfy topics are public). */
+    /** Member ids, amounts and hashes only: never phone numbers. */
     fun encodeRevisions(revisions: List<ExpenseRevisionEntity>): org.json.JSONArray {
         val arr = org.json.JSONArray()
         revisions.forEach { r ->

@@ -68,7 +68,7 @@ class SplitMateV240Rc12PersonNamesTest {
         val cloud = src("data/CloudGroupSyncRepository.kt")
         assertTrue(vm.contains("roomDao.observeAllMembers().first().withDisplayNames()"), "first Room read")
         assertTrue(vm.contains(".map { it.withDisplayNames() } // rc12"), "live Room updates")
-        assertTrue(Regex("""PersonNames\.display\(""").findAll(vm).count() >= 15, "local entry + profile name")
+        assertTrue(Regex("""PersonNames\.display\(""").findAll(vm).count() >= 13, "local entry + profile name")
         assertTrue(cloud.contains("name = com.splitmate.app.ui.PersonNames.display(m.optString(\"name\", \"\"))"), "names from other phones")
         assertTrue(cloud.contains("dao.getMembersForGroup(groupId).withDisplayNames()"))
         assertTrue(src("ui/components/ExpenseUiMappers.kt").contains("PersonNames.display(raw)"), "Money cards share the rule")

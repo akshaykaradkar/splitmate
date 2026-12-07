@@ -788,8 +788,7 @@ fun AvatarToken(
     initials: String,
     bg: Color,
     textColor: Color,
-    size: Int = 36,
-    isOnline: Boolean = false
+    size: Int = 36
 ) {
     val context = LocalContext.current
     val parsedDescriptor = remember(initials) {
@@ -845,25 +844,13 @@ fun AvatarToken(
                     .clip(avatarShape)
             )
         }
-        if (isOnline) {
-            val dotSize = if (size >= 36) 11.dp else 9.dp
-            Box(
-                modifier = Modifier
-                    .size(dotSize)
-                    .align(Alignment.BottomEnd)
-                    .clip(CircleShape)
-                    .background(com.splitmate.app.ui.theme.HubExtendedColors.presence().color)
-                    .border(1.5.dp, SplitMateTheme.SurfaceWhite, CircleShape)
-            )
-        }
     }
 }
 
 @Composable
 fun OverlappingAvatarStack(
     avatars: List<String>,
-    remainingCount: Int = 0,
-    onlineFlags: List<Boolean> = emptyList()
+    remainingCount: Int = 0
 ) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         avatars.forEachIndexed { index, seed ->
@@ -872,8 +859,7 @@ fun OverlappingAvatarStack(
                     initials = seed,
                     bg = com.splitmate.app.ui.DesignSystemBindings.activePalette.surfaceContainerHighest,
                     textColor = SplitMateTheme.PrimaryDark,
-                    size = 28,
-                    isOnline = onlineFlags.getOrNull(index) == true
+                    size = 28
                 )
             }
         }

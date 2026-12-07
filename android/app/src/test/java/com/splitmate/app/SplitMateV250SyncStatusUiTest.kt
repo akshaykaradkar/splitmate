@@ -122,13 +122,15 @@ class SplitMateV250SyncStatusUiTest {
         assertEquals("5 changes waiting", SyncStatusSummary.Waiting(5).heroLabel())
         assertEquals("All synced", SyncStatusSummary.Synced.heroLabel())
 
-        assertEquals("Syncing", SyncStatusSummary.Syncing.pillLabel(onlineFriends = 2, hasCloudPhone = true))
-        assertEquals("Offline", SyncStatusSummary.Offline(0).pillLabel(onlineFriends = 2, hasCloudPhone = true))
-        assertEquals("2 waiting", SyncStatusSummary.Offline(2).pillLabel(onlineFriends = 2, hasCloudPhone = true))
-        assertEquals("4 waiting", SyncStatusSummary.Waiting(4).pillLabel(onlineFriends = 2, hasCloudPhone = true))
-        assertEquals("2 online", SyncStatusSummary.Synced.pillLabel(onlineFriends = 2, hasCloudPhone = true))
-        assertEquals("Synced", SyncStatusSummary.Synced.pillLabel(onlineFriends = 0, hasCloudPhone = true))
-        assertEquals("Works offline", SyncStatusSummary.Synced.pillLabel(onlineFriends = 0, hasCloudPhone = false))
+        assertEquals("Syncing", SyncStatusSummary.Syncing.pillLabel(syncOn = true))
+        assertEquals("Offline", SyncStatusSummary.Offline(0).pillLabel(syncOn = true))
+        assertEquals("2 waiting", SyncStatusSummary.Offline(2).pillLabel(syncOn = true))
+        assertEquals("4 waiting", SyncStatusSummary.Waiting(4).pillLabel(syncOn = true))
+        assertEquals("Synced", SyncStatusSummary.Synced.pillLabel(syncOn = true))
+        // rc34: without a phone number and Google sign-in nothing leaves the phone.
+        assertEquals("Works offline", SyncStatusSummary.Synced.pillLabel(syncOn = false))
+        assertEquals("Works offline", SyncStatusSummary.Waiting(4).pillLabel(syncOn = false))
+        assertEquals("Offline", SyncStatusSummary.Offline(2).pillLabel(syncOn = false))
     }
 
     @Test

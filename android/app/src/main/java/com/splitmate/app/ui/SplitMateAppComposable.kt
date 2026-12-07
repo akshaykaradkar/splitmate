@@ -101,7 +101,6 @@ import androidx.graphics.shapes.Morph
 import com.splitmate.app.data.ExpenseGroupEntity
 import com.splitmate.app.data.GroupMemberEntity
 import com.splitmate.app.data.PhoneIdentityValidator
-import com.splitmate.app.data.PhoneOtpAuthManager
 import com.splitmate.app.ui.ContactPickerBottomSheet
 import com.splitmate.app.ui.DesignSystemBindings
 import com.splitmate.app.ui.GroupCategoryIcons
@@ -333,46 +332,8 @@ fun SplitMateApp(viewModel: SplitMateViewModel) {
         }
     }
 
-    // Real-Time Live Cloud Stream (< 1s delivery whenever any group member logs/edits an expense or settles up)
-    // v2.3.4: the OPENED trip's plan topic rides the same stream (added early so it stays inside the
-    // 12-topic cap). A plan-topic event triggers a Plan-tab plan sync, never a ledger sync.
-    val liveStreamTopicKey = remember(uiState.hasRegisteredProfile, uiState.userPhone, uiState.groups, uiState.openedGroupDetailId) {
-        if (!uiState.hasRegisteredProfile) {
-            emptyList()
-        } else {
-            val normPhone = com.splitmate.app.data.PhoneIdentityValidator.normalizeIndianPhone10(uiState.userPhone)
-            buildList {
-                if (normPhone.length == 10) {
-                    add("splitmate_v2_idx_$normPhone")
-                }
-                uiState.openedGroupDetailId
-                    ?.takeIf { opened -> uiState.groups.any { it.groupId == opened && !it.isDemoSeed } }
-                    ?.let { opened -> add(com.splitmate.app.data.CloudGroupSyncRepository.groupPlanTopicForGroupId(opened)) }
-                uiState.groups.filter { !it.isDemoSeed }.forEach { g ->
-                    add(com.splitmate.app.data.CloudGroupSyncRepository.groupTopicForGroupId(g.groupId))
-                }
-            }.distinct()
-        }
-    }
-    LaunchedEffect(liveStreamTopicKey) {
-        if (liveStreamTopicKey.isNotEmpty()) {
-            while (true) {
-                val changedTopic = com.splitmate.app.data.CloudGroupSyncRepository.awaitLiveCloudTopicChange(liveStreamTopicKey)
-                if (!changedTopic.isNullOrBlank()) {
-                    if (com.splitmate.app.data.guide.TripGuideServices.isPlanTopic(changedTopic)) {
-                        uiState.openedGroupDetailId?.let { com.splitmate.app.data.guide.TripGuideServices.onPlanTopicChanged(it) }
-                    } else {
-                        viewModel.handleLiveCloudTopicEvent(context, changedTopic)
-                    }
-                    kotlinx.coroutines.delay(500L)
-                } else {
-                    kotlinx.coroutines.delay(3_000L)
-                }
-            }
-        }
-    }
-
-    // Fast active-trip Cloud Sync loop (every 12s while viewing a specific trip so new expenses from other members appear within seconds)
+    // rc34: Firebase delivers other people's changes on its own. This loop only retries this
+    // phone's uploads for the open trip; it reads nothing from the network when nothing is waiting.
     LaunchedEffect(uiState.openedGroupDetailId, uiState.hasRegisteredProfile) {
         val openedGroupId = uiState.openedGroupDetailId
         if (uiState.hasRegisteredProfile && !openedGroupId.isNullOrBlank()) {
@@ -383,7 +344,7 @@ fun SplitMateApp(viewModel: SplitMateViewModel) {
         }
     }
 
-    // Automatic fault-tolerant background Cloud Sync & Online Presence heartbeat (every 45s while app is open)
+    // Safety net while the app is open: retries waiting uploads and looks for new trips.
     LaunchedEffect(uiState.userPhone, uiState.hasRegisteredProfile) {
         if (uiState.hasRegisteredProfile) {
             while (true) {
@@ -554,7 +515,12 @@ fun SplitMateCloudOtpOnboardingScreen(
         )
     }
 
-    var onboardingName by rememberSaveable { mutableStateOf(uiState.currentUserName.takeIf { it != "Explorer" }.orEmpty()) }
+    // The placeholder name ("You") is never offered as the person's name.
+    var onboardingName by rememberSaveable {
+        mutableStateOf(
+            uiState.currentUserName.takeIf { it != "Explorer" && it != com.splitmate.app.ui.DEFAULT_USER_NAME }.orEmpty()
+        )
+    }
     var onboardingPhone by rememberSaveable { mutableStateOf(uiState.userPhone) }
     var onboardingUpi by rememberSaveable { mutableStateOf(uiState.userUpiId) }
     var selectedAvatarStyleId by rememberSaveable { mutableStateOf(initialDescriptor.styleId) }
@@ -570,10 +536,6 @@ fun SplitMateCloudOtpOnboardingScreen(
         )
     }
     var isStudioExpanded by rememberSaveable { mutableStateOf(false) }
-    var enteredOtpCode by rememberSaveable { mutableStateOf("") }
-    var enteredPin4 by rememberSaveable { mutableStateOf("") }
-    var simVerifiedPhone10 by rememberSaveable { mutableStateOf("") }
-    var otpFeedbackMessage by remember { mutableStateOf<String?>(null) }
 
     val selectedGender = remember(selectedGenderId) { AvatarGender.fromId(selectedGenderId) }
 
@@ -613,59 +575,8 @@ fun SplitMateCloudOtpOnboardingScreen(
         )
     }
 
-    LaunchedEffect(normalizedPhone10, isValidPhone10) {
-        if (isValidPhone10) {
-            viewModel.lookupCloudProfileForPhone(normalizedPhone10) { record ->
-                if (record != null) {
-                    if (onboardingName.isBlank() && record.name.isNotBlank() && record.name != "Explorer") {
-                        onboardingName = record.name
-                    }
-                    if (onboardingUpi.isBlank() && record.upiVpa.isNotBlank()) {
-                        onboardingUpi = record.upiVpa
-                    }
-                    // Never overwrite avatar style, palette, gender, or customSeedKey if the user already customized them on this screen
-                    if (!hasUserCustomizedAvatar) {
-                        if (record.avatarStyle.isNotBlank()) {
-                            selectedAvatarStyleId = AvatarSeedCodec.parse(
-                                rawSeed = record.avatarSeed.ifBlank { record.name },
-                                fallbackStyleId = record.avatarStyle,
-                                fallbackColorPresetId = record.avatarColorPreset
-                            ).styleId
-                        }
-                        if (record.avatarColorPreset.isNotBlank()) {
-                            selectedColorPresetId = AvatarSeedCodec.parse(
-                                rawSeed = record.avatarSeed.ifBlank { record.name },
-                                fallbackStyleId = record.avatarStyle,
-                                fallbackColorPresetId = record.avatarColorPreset
-                            ).colorPresetId
-                        }
-                        if (record.avatarSeed.isNotBlank()) {
-                            val parsedRemote = AvatarSeedCodec.parse(
-                                rawSeed = record.avatarSeed,
-                                fallbackStyleId = record.avatarStyle.ifBlank { selectedAvatarStyleId },
-                                fallbackColorPresetId = record.avatarColorPreset.ifBlank { selectedColorPresetId }
-                            )
-                            selectedGenderId = parsedRemote.gender.id
-                            if (parsedRemote.seedKey.isNotBlank() && parsedRemote.seedKey != record.name) {
-                                customSeedKey = parsedRemote.seedKey
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    val discoveredProfile = uiState.discoveredCloudProfile?.takeIf { it.phone10 == normalizedPhone10 }
-    val hasExisting4DigitPin = remember(discoveredProfile, normalizedPhone10) {
-        val hash = discoveredProfile?.pinHash.orEmpty()
-        hash.isNotBlank() && PhoneOtpAuthManager.is4DigitPinHash(normalizedPhone10, hash)
-    }
-    var isPinVisible by rememberSaveable { mutableStateOf(false) }
-
     val nameBringIntoViewRequester = remember { BringIntoViewRequester() }
     val phoneBringIntoViewRequester = remember { BringIntoViewRequester() }
-    val pinBringIntoViewRequester = remember { BringIntoViewRequester() }
 
     val isImeVisible = WindowInsets.ime.getBottom(androidx.compose.ui.platform.LocalDensity.current) > 0
 
@@ -683,17 +594,11 @@ fun SplitMateCloudOtpOnboardingScreen(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            val onboardingStepCount = remember(
-                onboardingName,
-                discoveredProfile?.name,
-                isValidPhone10,
-                enteredPin4
-            ) {
+            val onboardingStepCount = remember(onboardingName, isValidPhone10) {
                 var steps = 1 // Step 1: Avatar Studio ready
-                if (onboardingName.trim().isNotBlank() || !discoveredProfile?.name.isNullOrBlank()) steps++
+                if (onboardingName.trim().isNotBlank()) steps++
                 if (isValidPhone10) steps++
-                if (enteredPin4.count { it.isDigit() } >= 4) steps++
-                steps.coerceIn(1, 4)
+                steps.coerceIn(1, 3)
             }
 
             Column(
@@ -718,7 +623,7 @@ fun SplitMateCloudOtpOnboardingScreen(
                         color = SplitMateTheme.SageSurface
                     ) {
                         Text(
-                            text = "Step $onboardingStepCount of 4",
+                            text = "Step $onboardingStepCount of 3",
                             fontFamily = FigtreeFontFamily,
                             style = androidx.compose.ui.text.TextStyle(fontFeatureSettings = "tnum"),
                             fontSize = 11.sp,
@@ -742,7 +647,7 @@ fun SplitMateCloudOtpOnboardingScreen(
                 phone = onboardingPhone,
                 selectedStyleId = selectedAvatarStyleId,
                 selectedColorPresetId = selectedColorPresetId,
-                isCompactMode = isImeVisible || uiState.isOtpChallengeActive
+                isCompactMode = isImeVisible
             )
 
             // 2. Unified M3 Expressive "Identity & Avatar Studio" Bento Card (28.dp corner radius)
@@ -1115,126 +1020,27 @@ fun SplitMateCloudOtpOnboardingScreen(
                             }
                     )
 
-                    if (isValidPhone10) {
-                        Surface(
-                            shape = RoundedCornerShape(14.dp),
-                            color = if (hasExisting4DigitPin) SplitMateTheme.Palette.primaryContainer.copy(alpha = 0.55f) else SplitMateTheme.Palette.surfaceContainer,
-                            border = BorderStroke(1.dp, if (hasExisting4DigitPin) SplitMateTheme.Extended.sage.color.copy(alpha = 0.35f) else SplitMateTheme.BorderLight),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Icon(
-                                    imageVector = if (hasExisting4DigitPin) Icons.Rounded.VerifiedUser else Icons.Rounded.Lock,
-                                    contentDescription = null,
-                                    tint = SplitMateTheme.Palette.primary,
-                                    modifier = Modifier.size(17.dp)
-                                )
-                                Text(
-                                    text = if (hasExisting4DigitPin) {
-                                        "Welcome back, ${discoveredProfile?.name ?: "Explorer"}! Enter your 4-digit PIN to unlock +91 $normalizedPhone10."
-                                    } else {
-                                        "Ready to sync +91 $normalizedPhone10! Optional 4-digit PIN below locks your account across devices."
-                                    },
-                                    fontFamily = SplitMateTheme.FontRounded,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = SplitMateTheme.Palette.primary
-                                )
-                            }
-                        }
-                    }
-
-                    // 4-Digit Account Security PIN (Optional for new profiles, required if existing PIN is set)
-                    OutlinedTextField(
-                        value = enteredPin4,
-                        onValueChange = { rawPin ->
-                            enteredPin4 = rawPin.filter { it.isDigit() }.take(4)
-                        },
-                        label = {
-                            Text(
-                                text = if (hasExisting4DigitPin) {
-                                    "Enter 4-digit Security PIN to Unlock Account"
-                                } else {
-                                    "Optional 4-digit Security PIN (Recommended for Multi-Device Lock)"
-                                },
-                                fontFamily = SplitMateTheme.FontRounded
-                            )
-                        },
-                        placeholder = { Text("Optional 4-digit PIN (or leave blank)") },
-                        leadingIcon = {
-                            Icon(Icons.Rounded.Lock, contentDescription = null, tint = SplitMateTheme.PrimaryDark)
-                        },
-                        trailingIcon = {
-                            ExpressivePlainTooltipBox(tooltipText = if (isPinVisible) "Hide PIN" else "Show PIN") {
-                                IconButton(onClick = { isPinVisible = !isPinVisible }, shapes = IconButtonDefaults.shapes()) {
-                                    Icon(
-                                        imageVector = if (isPinVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                                        contentDescription = if (isPinVisible) "Hide PIN" else "Show PIN",
-                                        tint = SplitMateTheme.PrimaryDark
-                                    )
-                                }
-                            }
-                        },
-                        visualTransformation = if (isPinVisible) {
-                            androidx.compose.ui.text.input.VisualTransformation.None
-                        } else {
-                            PasswordVisualTransformation()
-                        },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-                        singleLine = true,
-                        shape = SplitMateTheme.RadiusInput,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .bringIntoViewRequester(pinBringIntoViewRequester)
-                            .onFocusEvent { state ->
-                                if (state.isFocused) {
-                                    coroutineScope.launch {
-                                        delay(120L)
-                                        pinBringIntoViewRequester.bringIntoView()
-                                    }
-                                }
-                            }
-                    )
-
-                    // Primary Unified CTA: 10-Digit Phone Number + Optional 4-Digit Security PIN + Awaited Cloud Discovery
-                    val isPinReady = if (hasExisting4DigitPin) {
-                        enteredPin4.length == 4
-                    } else {
-                        enteredPin4.isEmpty() || enteredPin4.length == 4
-                    }
+                    // rc34: name and phone number only. Google sign-in is the next screen.
                     Button(
                         onClick = {
-                            val resolvedName = onboardingName.trim().ifBlank {
-                                discoveredProfile?.name?.takeIf { it.isNotBlank() } ?: "Explorer"
-                            }
-                            val resolvedUpi = onboardingUpi.trim().ifBlank {
-                                discoveredProfile?.upiVpa?.takeIf { it.isNotBlank() } ?: "$normalizedPhone10@upi"
-                            }
-                            val finalSeedKey = customSeedKey.ifBlank { resolvedName }
-                            otpFeedbackMessage = "Checking invitations for +91 $normalizedPhone10..."
-                            viewModel.verifyPinAndRestoreCloud(
-                                context = context,
-                                rawPhone = onboardingPhone,
-                                enteredPin4 = enteredPin4,
-                                fallbackUserName = resolvedName,
-                                fallbackUpiId = resolvedUpi,
-                                avatarStyleId = selectedAvatarStyleId,
-                                avatarColorPresetId = selectedColorPresetId,
-                                avatarGender = selectedGender.id,
-                                customSeedKey = finalSeedKey,
-                                preferLocalAvatarChoice = hasUserCustomizedAvatar || !hasExisting4DigitPin
-                            ) { ok, msg ->
-                                otpFeedbackMessage = msg
-                                if (ok) {
-                                    onCompleteToDashboard()
-                                }
-                            }
+                            val resolvedName = onboardingName.trim()
+                            val styledSeed = AvatarSeedCodec.encode(
+                                seedKey = customSeedKey.ifBlank { resolvedName },
+                                gender = selectedGender,
+                                styleId = selectedAvatarStyleId,
+                                colorPresetId = selectedColorPresetId
+                            )
+                            viewModel.completeOnboarding(
+                                name = resolvedName,
+                                countryName = "India",
+                                currencyCode = "INR",
+                                currencySymbol = "₹",
+                                avatarSeed = styledSeed,
+                                userPhone = normalizedPhone10
+                            )
+                            onCompleteToDashboard()
                         },
-                        enabled = isValidPhone10 && (onboardingName.trim().isNotBlank() || !discoveredProfile?.name.isNullOrBlank()) && isPinReady && !uiState.isCloudSyncing,
+                        enabled = isValidPhone10 && onboardingName.trim().isNotBlank(),
                         shapes = ButtonDefaults.shapes(),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = SplitMateTheme.SageText,
@@ -1245,85 +1051,29 @@ fun SplitMateCloudOtpOnboardingScreen(
                             .height(54.dp)
                     ) {
                         Icon(
-                            imageVector = if (hasExisting4DigitPin) Icons.Rounded.LockOpen else Icons.Rounded.VerifiedUser,
+                            imageVector = Icons.Rounded.VerifiedUser,
                             contentDescription = null,
                             tint = SplitMateTheme.SageSurface,
                             modifier = Modifier.size(18.dp)
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = when {
-                                uiState.isCloudSyncing -> "Checking invitations for +91 $normalizedPhone10..."
-                                hasExisting4DigitPin -> "Unlock Account & Sync Trips ->"
-                                else -> "Save Profile & Find My Trips ->"
-                            },
+                            text = "Continue",
                             fontFamily = SplitMateTheme.FontRounded,
                             fontWeight = FontWeight.ExtraBold,
                             fontSize = 15.sp,
                             color = SplitMateTheme.Extended.sage.onColor
                         )
-                        if (!uiState.isCloudSyncing) {
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
-                                contentDescription = null,
-                                tint = SplitMateTheme.Extended.sage.onColor,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                    }
-
-                    otpFeedbackMessage?.let { feedback ->
-                        Text(
-                            text = feedback,
-                            fontFamily = SplitMateTheme.FontRounded,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = if (
-                                feedback.contains("Invalid", ignoreCase = true) ||
-                                feedback.contains("Incorrect", ignoreCase = true) ||
-                                feedback.contains("Enter", ignoreCase = true)
-                            ) {
-                                SplitMateTheme.TerracottaText
-                            } else {
-                                SplitMateTheme.SageText
-                            }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
+                            contentDescription = null,
+                            tint = SplitMateTheme.Extended.sage.onColor,
+                            modifier = Modifier.size(18.dp)
                         )
                     }
-                }
-            }
 
-            // Secondary Offline-Only Action (clearly distinguished from Cloud Sync)
-            TextButton(
-                onClick = {
-                    val resolvedName = onboardingName.trim().ifBlank { "Explorer" }
-                    val finalSeedKey = customSeedKey.ifBlank { resolvedName }
-                    val styledSeed = AvatarSeedCodec.encode(
-                        seedKey = finalSeedKey,
-                        gender = selectedGender,
-                        styleId = selectedAvatarStyleId,
-                        colorPresetId = selectedColorPresetId
-                    )
-                    viewModel.completeOnboarding(
-                        name = resolvedName,
-                        countryName = "India",
-                        currencyCode = "INR",
-                        currencySymbol = "₹",
-                        avatarSeed = styledSeed,
-                        userPhone = normalizedPhone10
-                    )
-                    onCompleteToDashboard()
-                },
-                shapes = ButtonDefaults.shapes(),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text(
-                    text = "Continue in Offline Mode without Cloud Sync",
-                    fontFamily = SplitMateTheme.FontRounded,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = SplitMateTheme.TextSecondary
-                )
+                }
             }
         }
     }
@@ -2870,7 +2620,6 @@ fun LedgersDashboardScreen(
                         Spacer(modifier = Modifier.height(8.dp))
                         LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             items(groupMembers, key = { it.memberId }) { mbr ->
-                                val isMbrOnline = uiState.isMemberOnline(mbr)
                                 Surface(
                                     onClick = {
                                         if (!mbr.isCurrentUser) {
@@ -2891,8 +2640,7 @@ fun LedgersDashboardScreen(
                                             initials = mbr.avatarSeed,
                                             bg = SplitMateTheme.AccentSage,
                                             textColor = SplitMateTheme.Palette.onSurface,
-                                            size = 30,
-                                            isOnline = isMbrOnline
+                                            size = 30
                                         )
                                         Spacer(modifier = Modifier.width(8.dp))
                                         Column {
@@ -2907,7 +2655,6 @@ fun LedgersDashboardScreen(
                                             Text(
                                                 text = when {
                                                     isDeclinedMbr -> "Declined Invite"
-                                                    isMbrOnline -> "● Online now"
                                                     phone.length == 10 -> "+91 $phone"
                                                     mbr.isCurrentUser -> "Group Admin"
                                                     else -> "Tap to link phone"
@@ -2915,7 +2662,6 @@ fun LedgersDashboardScreen(
                                                 fontSize = 11.sp,
                                                 color = when {
                                                     isDeclinedMbr -> SplitMateTheme.TerracottaText
-                                                    isMbrOnline -> SplitMateTheme.Extended.online.onContainer
                                                     phone.length == 10 || mbr.isCurrentUser -> SplitMateTheme.SageText
                                                     else -> SplitMateTheme.TerracottaText
                                                 }
@@ -3910,10 +3656,6 @@ fun LedgersDashboardScreen(
     var showEndedTrips by rememberSaveable { mutableStateOf(false) }
     val homeListedGroups = homeTrips.listed(showEndedTrips)
     val homeEndedGroupIds = remember(homeTrips) { homeTrips.ended.map { it.groupId }.toSet() }
-    var upgradePhoneInput by rememberSaveable(uiState.userPhone) { mutableStateOf(uiState.userPhone) }
-    var upgradeOtpInput by rememberSaveable { mutableStateOf("") }
-    var showUpgradeOtpExpanded by rememberSaveable { mutableStateOf(false) }
-    var upgradeFeedbackMsg by remember { mutableStateOf<String?>(null) }
     var isDeclinedDrawerExpanded by rememberSaveable { mutableStateOf(false) }
 
     val renderMasterGroupListPane: @Composable () -> Unit = {
@@ -3990,24 +3732,23 @@ fun LedgersDashboardScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    val onlineFriendsTotal = remember(uiState.memberPresenceByPhone, uiState.members, uiState.userPhone) {
-                        uiState.onlineFriendsCount()
+                    // rc34: sync needs both a phone number and Google sign-in.
+                    val syncOn = remember(uiState.userPhone, uiState.account) {
+                        uiState.account is com.splitmate.app.ui.account.AccountUiState.SignedIn &&
+                            com.splitmate.app.data.PhoneIdentityValidator.normalizeIndianMobile(uiState.userPhone).length == 10
                     }
-                    val hasCloudPhone = remember(uiState.userPhone) {
-                        com.splitmate.app.data.PhoneIdentityValidator.normalizeIndianMobile(uiState.userPhone).length == 10
-                    }
-                    // Automatic Cloud Sync & Live Online Presence Pill
+                    // Sync status pill
                     // v2.4.0 rc3: official OutlinedButton with the M3 Expressive press morph.
                     OutlinedButton(
                         onClick = { viewModel.syncAllGroupsWithCloud(context) },
                         shapes = ButtonDefaults.shapes(),
                         colors = ButtonDefaults.outlinedButtonColors(
-                            containerColor = if (onlineFriendsTotal > 0) SplitMateTheme.Extended.online.container else SplitMateTheme.SurfaceWhite,
-                            contentColor = if (onlineFriendsTotal > 0) SplitMateTheme.Extended.online.onContainer else SplitMateTheme.PrimaryDark
+                            containerColor = SplitMateTheme.SurfaceWhite,
+                            contentColor = SplitMateTheme.PrimaryDark
                         ),
                         border = BorderStroke(
                             1.dp,
-                            if (onlineFriendsTotal > 0) SplitMateTheme.Extended.online.color.copy(alpha = 0.45f) else SplitMateTheme.BorderLight
+                            SplitMateTheme.BorderLight
                         ),
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
                     ) {
@@ -4020,13 +3761,6 @@ fun LedgersDashboardScreen(
                                     containerSize = 16.dp,
                                     containerColor = SplitMateTheme.SageSurface,
                                     indicatorColor = SplitMateTheme.SageText
-                                )
-                            } else if (syncSummary is SyncStatusSummary.Synced && onlineFriendsTotal > 0) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(8.dp)
-                                        .clip(CircleShape)
-                                        .background(SplitMateTheme.Extended.online.color)
                                 )
                             } else {
                                 SymbolIcon(
@@ -4042,11 +3776,11 @@ fun LedgersDashboardScreen(
                             }
                             Spacer(modifier = Modifier.width(5.dp))
                             Text(
-                                text = syncSummary.pillLabel(onlineFriendsTotal, hasCloudPhone),
+                                text = syncSummary.pillLabel(syncOn),
                                 fontFamily = SplitMateTheme.FontRounded,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.ExtraBold,
-                                color = if (onlineFriendsTotal > 0) SplitMateTheme.Extended.online.onContainer else SplitMateTheme.PrimaryDark
+                                color = SplitMateTheme.PrimaryDark
                             )
                         }
                     }
@@ -4103,182 +3837,6 @@ fun LedgersDashboardScreen(
             }
         }
 
-        // 1.2. Option 1 User Phone + 4-Digit PIN Cloud Sync Banner
-        val normalizedUserPhone10 = PhoneIdentityValidator.normalizeIndianPhone10(uiState.userPhone)
-        if (!uiState.isPhoneVerified && (normalizedUserPhone10.length == 10 || uiState.userPhone.isBlank())) {
-            item(key = "upgrade_phone_otp_banner") {
-                Card(
-                    shape = SplitMateTheme.RadiusCard,
-                    colors = CardDefaults.cardColors(containerColor = SplitMateTheme.SurfaceWhite),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .border(1.dp, SplitMateTheme.BorderLight, SplitMateTheme.RadiusCard)
-                ) {
-                    Column(
-                        modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(38.dp)
-                                        .clip(CircleShape)
-                                        .background(SplitMateTheme.Palette.primaryContainer),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    SymbolIcon(
-                                        imageVector = Icons.Rounded.Lock,
-                                        contentDescription = null,
-                                        tint = SplitMateTheme.Palette.primary,
-                                        modifier = Modifier.size(20.dp)
-                                    )
-                                }
-                                Spacer(modifier = Modifier.width(10.dp))
-                                Column {
-                                    Text(
-                                        text = "Link phone and PIN",
-                                        fontFamily = SplitMateTheme.FontDisplay,
-                                        fontSize = 15.sp,
-                                        fontWeight = FontWeight.ExtraBold,
-                                        color = SplitMateTheme.PrimaryDark
-                                    )
-                                    Text(
-                                        text = if (normalizedUserPhone10.length == 10) {
-                                            "Unlock +91 $normalizedUserPhone10 with your 4-digit PIN to sync shared trips"
-                                        } else {
-                                            "Link your 10-digit mobile number and 4-digit PIN to sync groups across phones"
-                                        },
-                                        fontFamily = SplitMateTheme.FontRounded,
-                                        fontSize = 11.sp,
-                                        color = SplitMateTheme.TextSecondary
-                                    )
-                                }
-                            }
-                            Spacer(modifier = Modifier.width(8.dp))
-                            // v2.4.0 rc3: official Button with the M3 Expressive press morph.
-                            Button(
-                                onClick = {
-                                    showUpgradeOtpExpanded = !showUpgradeOtpExpanded
-                                },
-                                shapes = ButtonDefaults.shapes(),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = SplitMateTheme.Extended.sage.color,
-                                    contentColor = SplitMateTheme.Palette.surfaceContainerLow
-                                ),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
-                            ) {
-                                Text(
-                                    text = "Link phone and PIN",
-                                    fontFamily = SplitMateTheme.FontRounded,
-                                    fontWeight = FontWeight.ExtraBold,
-                                    fontSize = 11.sp,
-                                    color = SplitMateTheme.Palette.surfaceContainerLow
-                                )
-                            }
-                        }
-
-                        if (showUpgradeOtpExpanded) {
-                            val cleanUpgradePhone10 = PhoneIdentityValidator.normalizeIndianPhone10(upgradePhoneInput)
-                            val isValidUpgradePhone = PhoneIdentityValidator.isValidIndianMobile10(cleanUpgradePhone10)
-
-                            OutlinedTextField(
-                                value = upgradePhoneInput,
-                                onValueChange = { upgradePhoneInput = it },
-                                label = { Text("10-digit mobile number (+91)") },
-                                leadingIcon = {
-                                    SymbolIcon(Icons.Rounded.PhoneIphone, contentDescription = null, tint = SplitMateTheme.PrimaryDark)
-                                },
-                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
-                                singleLine = true,
-                                shape = SplitMateTheme.RadiusInput,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-
-                            OutlinedTextField(
-                                value = upgradeOtpInput,
-                                onValueChange = { rawPin ->
-                                    upgradeOtpInput = rawPin.filter { it.isDigit() }.take(4)
-                                },
-                                label = { Text("4-digit security PIN") },
-                                leadingIcon = {
-                                    SymbolIcon(Icons.Rounded.Lock, contentDescription = null, tint = SplitMateTheme.PrimaryDark)
-                                },
-                                visualTransformation = PasswordVisualTransformation(),
-                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-                                singleLine = true,
-                                shape = SplitMateTheme.RadiusInput,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-
-                            Button(
-                                onClick = {
-                                    val clean10 = PhoneIdentityValidator.normalizeIndianPhone10(upgradePhoneInput)
-                                    val parsedDescriptor = AvatarSeedCodec.parse(
-                                        rawSeed = uiState.avatarSeed.ifBlank { uiState.currentUserName },
-                                        fallbackStyleId = uiState.avatarStyleId,
-                                        fallbackColorPresetId = uiState.avatarColorPresetId
-                                    )
-                                    viewModel.verifyPinAndRestoreCloud(
-                                        context = context,
-                                        rawPhone = upgradePhoneInput,
-                                        enteredPin4 = upgradeOtpInput,
-                                        fallbackUserName = uiState.currentUserName.ifBlank { "You" },
-                                        fallbackUpiId = uiState.userUpiId.ifBlank { "$clean10@upi" },
-                                        avatarStyleId = parsedDescriptor.styleId,
-                                        avatarColorPresetId = parsedDescriptor.colorPresetId,
-                                        avatarGender = parsedDescriptor.gender.id,
-                                        customSeedKey = parsedDescriptor.seedKey,
-                                        preferLocalAvatarChoice = true
-                                    ) { ok, msg ->
-                                        upgradeFeedbackMsg = msg
-                                        if (ok) {
-                                            showUpgradeOtpExpanded = false
-                                        }
-                                    }
-                                },
-                                enabled = isValidUpgradePhone && upgradeOtpInput.length == 4 && !uiState.isCloudSyncing,
-                                shapes = ButtonDefaults.shapes(),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = SplitMateTheme.Extended.sage.color,
-                                    contentColor = SplitMateTheme.Palette.surfaceContainerLow
-                                ),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                SymbolIcon(Icons.Rounded.CloudDone, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(
-                                    text = if (uiState.isCloudSyncing) "Syncing shared trips..." else "Save PIN and sync trips",
-                                    fontWeight = FontWeight.ExtraBold
-                                )
-                            }
-
-                            upgradeFeedbackMsg?.let { msg ->
-                                Text(
-                                    text = msg,
-                                    fontFamily = SplitMateTheme.FontRounded,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = if (msg.contains("Incorrect", ignoreCase = true) || msg.contains("Enter", ignoreCase = true)) {
-                                        SplitMateTheme.Palette.secondary
-                                    } else {
-                                        SplitMateTheme.Extended.sage.color
-                                    }
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
         // 1.5. Pending Group Invites (Prominent Buckwheat PendingGroupInviteCard)
         if (uiState.pendingInviteGroups.isNotEmpty()) {
             items(uiState.pendingInviteGroups, key = { "pending_${it.groupId}" }) { pendingGroup ->
@@ -4286,7 +3844,7 @@ fun LedgersDashboardScreen(
                 PendingGroupInviteCard(
                     group = pendingGroup,
                     memberCount = groupMemberCount,
-                    userPhone = uiState.userPhone.ifBlank { uiState.pendingOtpPhone10 },
+                    userPhone = uiState.userPhone,
                     onAcceptClick = { viewModel.acceptGroupInvite(context, pendingGroup.groupId) },
                     onDeclineClick = { viewModel.declineGroupInvite(context, pendingGroup.groupId) }
                 )
@@ -4864,39 +4422,12 @@ fun LedgersDashboardScreen(
                                     ) {
                                         OverlappingAvatarStack(
                                             avatars = groupCard.memberSeeds,
-                                            remainingCount = groupCard.remainingCount,
-                                            onlineFlags = groupCard.memberOnlineFlags
+                                            remainingCount = groupCard.remainingCount
                                         )
                                         Row(
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                                         ) {
-                                            if (groupCard.onlineFriendsCount > 0) {
-                                                Surface(
-                                                    shape = CircleShape,
-                                                    color = SplitMateTheme.Extended.online.container
-                                                ) {
-                                                    Row(
-                                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
-                                                        verticalAlignment = Alignment.CenterVertically,
-                                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                                    ) {
-                                                        Box(
-                                                            modifier = Modifier
-                                                                .size(6.dp)
-                                                                .clip(CircleShape)
-                                                                .background(SplitMateTheme.Extended.online.color)
-                                                        )
-                                                        Text(
-                                                            text = "${groupCard.onlineFriendsCount} online",
-                                                            fontFamily = SplitMateTheme.FontRounded,
-                                                            fontSize = 11.sp,
-                                                            fontWeight = FontWeight.ExtraBold,
-                                                            color = SplitMateTheme.Extended.online.onContainer
-                                                        )
-                                                    }
-                                                }
-                                            }
                                             Text(
                                                 text = groupCard.statusPillText,
                                                 fontFamily = SplitMateTheme.FontRounded,

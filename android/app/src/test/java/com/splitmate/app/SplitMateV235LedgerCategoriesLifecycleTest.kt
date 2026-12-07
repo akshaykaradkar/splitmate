@@ -80,17 +80,6 @@ class SplitMateV235LedgerCategoriesLifecycleTest {
     }
 
     @Test
-    @DisplayName("X03 structural hash: unchanged without extras, changes on wrap-up / new category (so it syncs)")
-    fun structuralHash() {
-        val base = CloudGroupSyncRepository.computeStructuralLedgerHash(doc())
-        assertEquals(base, CloudGroupSyncRepository.computeStructuralLedgerHash(doc(categories = emptyList(), lifecycle = null)))
-        val ended = TripLifecycleRecord(TripLifecycleState.ENDED, 1L, "9876543210", null, null, 2L)
-        assertNotEquals(base, CloudGroupSyncRepository.computeStructuralLedgerHash(doc(lifecycle = ended)))
-        val cat = CloudCustomCategory("c_1", "Toll", "toll", "LOCAL_TRANSPORT", "", 3L)
-        assertNotEquals(base, CloudGroupSyncRepository.computeStructuralLedgerHash(doc(categories = listOf(cat))))
-    }
-
-    @Test
     @DisplayName("X04 customCategories merge: union by id, LWW, tombstone beats stale re-add")
     fun categoryMerge() {
         val a1 = CloudCustomCategory("1", "Food", "food", "FOOD", "", 100L)

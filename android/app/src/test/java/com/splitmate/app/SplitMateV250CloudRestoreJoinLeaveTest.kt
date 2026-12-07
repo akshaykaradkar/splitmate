@@ -80,7 +80,6 @@ class SplitMateV250CloudRestoreJoinLeaveTest {
     @Before
     fun setup() {
         CloudGroupSyncRepository.resetInMemoryStateForTests()
-        CloudGroupSyncRepository.ntfyDisabledForTests = true
         CloudGroupSyncRepository.init(context)
         server = FakeCloudServer()
         gateway = FakeCloudLedgerGateway(server)
@@ -89,8 +88,6 @@ class SplitMateV250CloudRestoreJoinLeaveTest {
     @After
     fun tearDown() {
         CloudGroupSyncRepository.cloudLedger = null
-        CloudGroupSyncRepository.ntfyDisabledForTests = false
-        CloudGroupSyncRepository.ntfyRequestLogForTests = null
         CloudGroupSyncRepository.resetInMemoryStateForTests()
         openDbs.forEach { it.close() }
         openDbs.clear()
@@ -583,50 +580,6 @@ class SplitMateV250CloudRestoreJoinLeaveTest {
     }
 
     @Test
-    fun `RJ_11 restoring a trip from Firebase sends nothing to the old sync server, and neither does the next passive sync`() =
-        runBlocking {
-            val gid = "grp_restore_fast"
-            seedTripOnServer(
-                groupId = gid,
-                groupName = "Hampi",
-                joinCode6 = "FG78HJ",
-                memberUids = listOf("uid_a", "uid_b")
-            )
-            gateway.uid = "uid_b"
-            CloudGroupSyncRepository.cloudLedger = CloudLedgerBridge(gateway)
-            val requests = java.util.Collections.synchronizedList(mutableListOf<String>())
-            CloudGroupSyncRepository.ntfyRequestLogForTests = requests
-
-            val dao = newDb()
-            val summary = CloudGroupSyncRepository.restoreAndSyncAllForVerifiedPhone(
-                context = context,
-                dao = dao,
-                phone10 = phoneB
-            )
-            assertEquals(1, summary.cloudRestoredGroupsCount)
-            assertNotNull(dao.getGroupById(gid))
-
-            val groupTopic = CloudGroupSyncRepository.groupTopicForGroupId(gid)
-            val afterRestore = requests.toList()
-            assertTrue(afterRestore.none { it.startsWith("POST") }, "Restore must not upload to ntfy: $afterRestore")
-            assertTrue(afterRestore.none { groupTopic in it }, "Restore must not download the trip from ntfy: $afterRestore")
-
-            // The next ordinary background sync may download once, but must not re-announce the trip
-            // to every member (that burst is what made a fresh install slow).
-            CloudGroupSyncRepository.syncGroupWithCloud(
-                context = context,
-                dao = dao,
-                groupId = gid,
-                localUserPhone10 = phoneB,
-                localUserName = "Bob",
-                isLocalMutation = false
-            )
-            val afterSecondSync = requests.toList()
-            assertTrue(afterSecondSync.none { it.startsWith("POST") }, "Passive sync must not re-announce: $afterSecondSync")
-            assertEquals(1, afterSecondSync.count { it.startsWith("GET") && groupTopic in it })
-        }
-
-    @Test
     fun `RJ_12 the background sync asks Firebase for the trip list once and then waits, a forced sync asks again`() =
         runBlocking {
             seedTripOnServer(
@@ -912,5 +865,45 @@ class SplitMateV250CloudRestoreJoinLeaveTest {
             Thread.sleep(20L)
         }
         assertEquals(null, server.accountName("uid_b"))
+    }
+
+    // ---- rc34: live delivery with no timer -------------------------------------------------------
+
+    @Test
+    fun `RJ_21 an expense added on another phone shows up here as soon as Firebase reports it, with no timed sync`() = runProfileTest {
+        val gid = "grp_live"
+        seedTripOnServer(groupId = gid, groupName = "Coorg", joinCode6 = "LV12ZX", memberUids = listOf("uid_a", "uid_b"))
+        val dao = newDb()
+        dao.upsertUserProfile(profileRow("Bob", phoneB))
+        val auth = FakeAuth(null)
+        val vm = newVm(dao, auth)
+        advanceUntilIdle()
+        auth.emit(AccountSession("uid_b", "Bob", "bob@example.com"))
+        awaitUntil("The trip must be restored first") { vm.uiState.value.groups.any { it.groupId == gid } }
+
+        // The other phone uploads a new expense.
+        val base = sampleLedgerDoc(gid, "Coorg", "LV12ZX")
+        val live = base.expenses.single().copy(expenseId = "exp_live", title = "Live dinner", createdAt = 5000L)
+        val withLive = base.copy(
+            expenses = base.expenses + live,
+            splits = base.splits + base.splits.map { it.copy(splitId = "live_${it.splitId}", expenseId = "exp_live") },
+            updatedAtEpochMs = System.currentTimeMillis()
+        )
+        server.write(gid, LedgerRecordCodec.split(withLive).records.values.toList())
+
+        // Nothing in the ViewModel runs on a timer: until Firebase reports the change it is not here.
+        repeat(3) {
+            advanceUntilIdle()
+            Thread.sleep(20L)
+        }
+        assertTrue(vm.uiState.value.expenses.none { it.expenseId == "exp_live" }, "Must not appear before Firebase reports it")
+
+        server.resetWriteCount()
+        gateway.emitRemoteChange(gid)
+        awaitUntil("The new expense must appear after Firebase reports the change") {
+            vm.uiState.value.expenses.any { it.expenseId == "exp_live" }
+        }
+        assertEquals(2, dao.getSplitsForGroup(gid).count { it.expenseId == "exp_live" })
+        assertEquals(0, server.writeCount, "Receiving a change must not upload anything back")
     }
 }

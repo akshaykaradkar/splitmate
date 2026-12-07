@@ -7,8 +7,7 @@ import com.splitmate.app.data.guide.content.WikimediaGuideSource
 import com.splitmate.app.data.guide.flags.GuideFeatureFlagsProvider
 import com.splitmate.app.data.guide.loop.DeterministicLoopOptimizer
 import com.splitmate.app.data.guide.loop.NominatimGeocoder
-import com.splitmate.app.data.guide.sync.NtfyPlanManifestSync
-import com.splitmate.app.data.guide.sync.NtfyPlanMessage
+import com.splitmate.app.data.guide.sync.PlanSyncMessage
 import com.splitmate.app.data.guide.sync.PlanManifestCodec
 import com.splitmate.app.data.guide.sync.PlanManifestMerger
 import com.splitmate.app.data.guide.sync.TripGuideStore
@@ -62,12 +61,12 @@ interface StayGeocoder {
     suspend fun geocode(nameHint: String, destinationLabel: String?): StayResolution
 }
 
-/** Plan-topic transport (ntfy). */
+/** Shared-plan transport (Firebase). */
 interface PlanSyncTransport {
-    /** Valid manifests after [sinceMessageId] (or the last 12 h), oldest first; empty on failure. */
-    suspend fun fetchAll(groupId: String, sinceMessageId: String?): List<NtfyPlanMessage>
+    /** Server plans this phone has not merged yet, oldest first; empty when there are none or on failure. */
+    suspend fun fetchAll(groupId: String, sinceMessageId: String?): List<PlanSyncMessage>
 
-    /** Publishes; returns the ntfy message id ("" when unknown) or null on failure. */
+    /** Publishes; returns a message id ("" when there is none) or null on failure. */
     suspend fun publish(groupId: String, manifest: PlanManifest): String?
 }
 
@@ -115,11 +114,6 @@ class WikimediaGuideContentSource(
 class NominatimStayGeocoder(private val geocoder: NominatimGeocoder) : StayGeocoder {
     // v2.3.5 (#3): full name -> name + locality -> name + destination, limit 3, max 3 requests.
     override suspend fun geocode(nameHint: String, destinationLabel: String?) = geocoder.geocodeSmart(nameHint, destinationLabel)
-}
-
-class NtfyPlanSyncTransport(private val sync: NtfyPlanManifestSync) : PlanSyncTransport {
-    override suspend fun fetchAll(groupId: String, sinceMessageId: String?) = sync.fetchAll(groupId, sinceMessageId)
-    override suspend fun publish(groupId: String, manifest: PlanManifest) = sync.publishForMessageId(groupId, manifest)
 }
 
 class ProviderGuideFlagsSource(private val provider: GuideFeatureFlagsProvider) : GuideFlagsSource {
@@ -500,10 +494,9 @@ class TripGuideRepository(
     }
 
     /**
-     * Publishes when the row is pending push or [NtfyPlanManifestSync.shouldRepublish] says so
-     * (content changed / > 6 h since the last publish, to survive ntfy's 12 h cache). Empty
-     * manifests are never published. The poll cursor is NOT advanced to our own message id, so a
-     * peer message published just before ours is never skipped. Returns true when published.
+     * Publishes when the row is pending push, when nothing has been published since the app started,
+     * or when the plan differs from the last one published or merged. Empty manifests are never
+     * published. Returns true when published.
      */
     suspend fun publishIfNeeded(groupId: String): Boolean = safely(false) {
         val row = store.getManifestEntity(groupId) ?: return@safely false
@@ -512,7 +505,7 @@ class TripGuideRepository(
         val hash = PlanManifestCodec.contentHash(m, row.shareStay)
         val now = clock()
         val last = lastPublished[groupId]
-        val needed = row.pendingPush || NtfyPlanManifestSync.shouldRepublish(last?.first, hash, last?.second, now)
+        val needed = row.pendingPush || last?.first != hash
         if (!needed) return@safely false
         planSync.publish(groupId, m) ?: return@safely false
         store.markPushed(groupId, null)

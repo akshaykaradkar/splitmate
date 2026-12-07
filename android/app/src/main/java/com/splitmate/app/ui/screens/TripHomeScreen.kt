@@ -521,8 +521,7 @@ fun TripHubMemberAvatar(
     size: Dp = 42.dp,
     backgroundColor: Color,
     textColor: Color,
-    fontSize: TextUnit = 14.sp,
-    isOnline: Boolean = false
+    fontSize: TextUnit = 14.sp
 ) {
     val context = LocalContext.current
     val effectiveSeed = seedOrName.ifBlank { fallbackName }
@@ -573,17 +572,6 @@ fun TripHubMemberAvatar(
                 modifier = Modifier
                     .fillMaxSize()
                     .clip(avatarShape)
-            )
-        }
-        if (isOnline) {
-            val dotSize = if (size >= 40.dp) 12.dp else 9.dp
-            Box(
-                modifier = Modifier
-                    .size(dotSize)
-                    .align(Alignment.BottomEnd)
-                    .clip(CircleShape)
-                    .background(HubExtendedColors.presence().color)
-                    .border(1.5.dp, TripHubTokens.CardSurface, CircleShape)
             )
         }
     }
@@ -994,10 +982,6 @@ fun TripHomeScreen(
     var showAddBookingBottomSheet by remember { mutableStateOf(false) }
     var inspectedBerthChartSnapshot by remember { mutableStateOf<Pair<ExpenseEntity, LivePnrStatusSnapshot?>?>(null) }
 
-    val onlineFriendsCount = remember(uiState.memberPresenceByPhone, uiState.members, resolvedGroupId, uiState.userPhone) {
-        uiState.onlineFriendsCount(resolvedGroupId)
-    }
-
     // Category counts in Room (strictly > 0 for sub-filter chips)
     val categoryCounts: Map<TripHubBookingCategory, Int> = remember(classifiedExpenses) {
         val counts = LinkedHashMap<TripHubBookingCategory, Int>()
@@ -1134,7 +1118,6 @@ fun TripHomeScreen(
                 sharedTitleKey = null,
                 subtitle = if (tripLifecycleState == com.splitmate.app.data.TripLifecycleResolver.State.ENDED) "Ended · $dynamicTripSubtitle" else dynamicTripSubtitle,
                 activePerspectiveMember = activePerspectiveMember,
-                onlineFriendsCount = onlineFriendsCount,
                 isCloudSyncing = uiState.isCloudSyncing,
                 moneyNeedsAttention = !moneyCheckReport.passed,
                 isSearchExpanded = isSearchExpanded,
@@ -1810,7 +1793,6 @@ private fun TripHubTopBar(
     sharedTitleKey: String? = null,
     subtitle: String,
     @Suppress("UNUSED_PARAMETER") activePerspectiveMember: GroupMemberEntity?,
-    onlineFriendsCount: Int = 0,
     isCloudSyncing: Boolean = false,
     /** v2.3.6 P3: a Money check fails, so the Money tab shows an error dot. */
     moneyNeedsAttention: Boolean = false,
@@ -1907,33 +1889,18 @@ private fun TripHubTopBar(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(5.dp)
                         ) {
-                            if (onlineFriendsCount > 0) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(8.dp)
-                                        .clip(CircleShape)
-                                        .background(HubExtendedColors.presence().color)
-                                )
-                                Text(
-                                    text = "$onlineFriendsCount online",
-                                    fontWeight = FontWeight.ExtraBold,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = TripHubTokens.TextPrimary
-                                )
-                            } else {
-                                SymbolIcon(
-                                    imageVector = Icons.Rounded.PersonAdd,
-                                    contentDescription = null,
-                                    tint = TripHubTokens.TextPrimary,
-                                    modifier = Modifier.size(14.dp)
-                                )
-                                Text(
-                                    text = "Invite",
-                                    fontWeight = FontWeight.Bold,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = TripHubTokens.TextPrimary
-                                )
-                            }
+                            SymbolIcon(
+                                imageVector = Icons.Rounded.PersonAdd,
+                                contentDescription = null,
+                                tint = TripHubTokens.TextPrimary,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = "Invite",
+                                fontWeight = FontWeight.Bold,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = TripHubTokens.TextPrimary
+                            )
                         }
                     }
                 }
@@ -6022,8 +5989,6 @@ private fun TripHubMoneySettlementView(
                     val fromMember = groupMembers.find { it.memberId == settlement.fromMemberId }
                     val toMember = groupMembers.find { it.memberId == settlement.toMemberId }
                     val isCurrentUserPayer = currentUserId == settlement.fromMemberId
-                    val isFromOnline = fromMember != null && uiState.isMemberOnline(fromMember)
-                    val isToOnline = toMember != null && uiState.isMemberOnline(toMember)
                     val formattedAmount = formatIndianRupeesFromCents(settlement.amountCents)
                     val canMarkPaid = viewModel.canCurrentUserMarkTransferPaid(
                         groupId = groupId,
@@ -6141,8 +6106,7 @@ private fun TripHubMoneySettlementView(
                                             size = 36.dp,
                                             backgroundColor = if (isCurrentUserPayer) TripHubTokens.TerracottaPeachBg else TripHubTokens.PositiveSagePillBg,
                                             textColor = if (isCurrentUserPayer) TripHubTokens.TerracottaIconTint else TripHubTokens.PositiveSageText,
-                                            fontSize = 12.sp,
-                                            isOnline = if (isCurrentUserPayer) isToOnline else isFromOnline
+                                            fontSize = 12.sp
                                         )
                                         Column(modifier = Modifier.weight(1f)) {
                                             Row(
@@ -6336,8 +6300,6 @@ private fun TripHubMoneySettlementView(
                 ) { index, settlement ->
                     val fromMember = groupMembers.find { it.memberId == settlement.fromMemberId }
                     val toMember = groupMembers.find { it.memberId == settlement.toMemberId }
-                    val isFromOnline = fromMember != null && uiState.isMemberOnline(fromMember)
-                    val isToOnline = toMember != null && uiState.isMemberOnline(toMember)
                     val formattedAmount = formatIndianRupeesFromCents(settlement.amountCents)
                     val canMarkPaid = viewModel.canCurrentUserMarkTransferPaid(
                         groupId = groupId,
@@ -6377,8 +6339,7 @@ private fun TripHubMoneySettlementView(
                                         size = 30.dp,
                                         backgroundColor = TripHubTokens.SunkenWell,
                                         textColor = TripHubTokens.TextPrimary,
-                                        fontSize = 11.sp,
-                                        isOnline = isFromOnline
+                                        fontSize = 11.sp
                                     )
                                     Text(
                                         text = settlement.fromName,
@@ -6400,8 +6361,7 @@ private fun TripHubMoneySettlementView(
                                         size = 30.dp,
                                         backgroundColor = TripHubTokens.PositiveSagePillBg,
                                         textColor = TripHubTokens.PositiveSageText,
-                                        fontSize = 11.sp,
-                                        isOnline = isToOnline
+                                        fontSize = 11.sp
                                     )
                                     Text(
                                         text = settlement.toName,
@@ -6984,7 +6944,6 @@ private fun TripHubPeoplePerspectiveView(
     selectedMemberForActions?.let { targetMember ->
         val isTargetMe = targetMember.isCurrentUser
         val isTargetOrganizer = organizerMembers.any { it.memberId == targetMember.memberId }
-        val isTargetOnline = uiState.isMemberOnline(targetMember)
         val targetCleanPhone10 = com.splitmate.app.data.PhoneIdentityValidator.extractMemberPhone10(
             targetMember.userPhone,
             targetMember.upiId
@@ -7039,8 +6998,7 @@ private fun TripHubPeoplePerspectiveView(
                             size = 44.dp,
                             backgroundColor = TripHubTokens.SunkenWell,
                             textColor = TripHubTokens.TextPrimary,
-                            fontSize = 15.sp,
-                            isOnline = isTargetOnline
+                            fontSize = 15.sp
                         )
                         Column(modifier = Modifier.weight(1f)) {
                             Row(
@@ -7458,7 +7416,6 @@ private fun TripHubPeoplePerspectiveView(
         ) { index, member ->
             val isMe = member.isCurrentUser
             val isMemberOrganizer = organizerMembers.any { it.memberId == member.memberId }
-            val isOnline = uiState.isMemberOnline(member)
             val cleanPhone10 = com.splitmate.app.data.PhoneIdentityValidator.extractMemberPhone10(member.userPhone, member.upiId)
             val formattedPhone10 = if (cleanPhone10.length == 10) {
                 "${cleanPhone10.substring(0, 5)} ${cleanPhone10.substring(5)}"
@@ -7502,8 +7459,7 @@ private fun TripHubPeoplePerspectiveView(
                         size = 38.dp,
                         backgroundColor = if (isMe) TripHubTokens.PositiveSagePillBg else TripHubTokens.SunkenWell,
                         textColor = if (isMe) TripHubTokens.PositiveSageText else TripHubTokens.TextPrimary,
-                        fontSize = 13.sp,
-                        isOnline = isOnline
+                        fontSize = 13.sp
                     )
                 },
                 supportingContent = {

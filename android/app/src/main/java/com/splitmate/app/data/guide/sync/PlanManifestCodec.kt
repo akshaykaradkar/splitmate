@@ -30,7 +30,7 @@ data class EncodedPlanManifest(
 }
 
 /**
- * [PlanManifest] <-> compact JSON for the group's ntfy plan topic.
+ * [PlanManifest] <-> compact JSON for the shared plan record.
  *
  * Wire format (schema `v = 1`, keys sorted, empty/nullable members omitted):
  * ```
@@ -56,7 +56,7 @@ object PlanManifestCodec {
     /** Reserved place id: the stay pin. `hidden["stay"]` is the stay-clear tombstone. */
     const val STAY_ID = "stay"
 
-    /** Upper bound for raw payloads accepted by [decode] (ntfy message limit is 4,096 bytes). */
+    /** Upper bound for raw payloads accepted by [decode] (the old sync's message limit was 4,096 bytes). */
     const val MAX_DECODE_CHARS = 8_192
     const val MAX_ENTRIES_PER_MAP = 400
     const val MAX_PLACE_ID_LENGTH = 128

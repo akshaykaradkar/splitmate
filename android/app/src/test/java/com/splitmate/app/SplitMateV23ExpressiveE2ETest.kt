@@ -1335,43 +1335,6 @@ class SplitMateV23ExpressiveE2ETest {
         }
 
         @Test
-        fun `F17_T1_02 CloudGroupSyncRepository groupTopicForGroupId generates deterministic ntfy topic name`() {
-            val topic = CloudGroupSyncRepository.groupTopicForGroupId("g_tahoe")
-            assertTrue(topic.isNotBlank())
-            assertEquals(topic, CloudGroupSyncRepository.groupTopicForGroupId("g_tahoe"))
-        }
-
-        @Test
-        fun `F17_T1_03 CloudGroupSyncRepository isPhoneOnlineNow evaluates 5-minute heartbeat window accurately`() {
-            val nowMs = 1_700_000_000_000L
-            val presenceMap = mapOf(
-                "9876543210" to (nowMs - 60_000L),
-                "9123456789" to (nowMs - 600_000L)
-            )
-            assertTrue(CloudGroupSyncRepository.isPhoneOnlineNow("9876543210", presenceMap, nowMs))
-            assertFalse(CloudGroupSyncRepository.isPhoneOnlineNow("9123456789", presenceMap, nowMs))
-        }
-
-        @Test
-        fun `F17_T1_04 SplitMateUiState isMemberOnline and onlineFriendsCount reflect active presence map`() {
-            val nowMs = 1_700_000_000_000L
-            val me = GroupMemberEntity("m_me", "g1", "Akshay", "Akshay|Male", isCurrentUser = true, userPhone = "9999988888")
-            val f1 = GroupMemberEntity("m_f1", "g1", "Rohan", "Rohan|Male", isCurrentUser = false, userPhone = "9876543210")
-            val f2 = GroupMemberEntity("m_f2", "g1", "Priya", "Priya|Female", isCurrentUser = false, userPhone = "9123456789")
-            val state = com.splitmate.app.ui.SplitMateUiState(
-                userPhone = "9999988888",
-                groups = listOf(ExpenseGroupEntity("g1", "Trip")),
-                activeGroupId = "g1",
-                members = listOf(me, f1, f2),
-                memberPresenceByPhone = mapOf("9876543210" to (nowMs - 30_000L))
-            )
-            assertTrue(state.isMemberOnline(me, nowMs))
-            assertTrue(state.isMemberOnline(f1, nowMs))
-            assertFalse(state.isMemberOnline(f2, nowMs))
-            assertEquals(1, state.onlineFriendsCount("g1", nowMs))
-        }
-
-        @Test
         fun `F17_T1_05 SplitMateViewModel onNetworkConnectivityChanged updates isOfflineMode flag`() = runTest {
             val vm = SplitMateViewModel(dao = null, ioDispatcher = testDispatcher)
             vm.onNetworkConnectivityChanged(context = null, isConnected = false)
@@ -2505,38 +2468,9 @@ class SplitMateV23ExpressiveE2ETest {
         // --- F17 Boundary Cases ---
 
         @Test
-        fun `F17_T2_01 CloudGroupSyncRepository isPhoneOnlineNow returns false for invalid or empty phone`() {
-            val nowMs = 1_700_000_000_000L
-            val map = mapOf("9876543210" to nowMs)
-            assertFalse(CloudGroupSyncRepository.isPhoneOnlineNow("", map, nowMs))
-            assertFalse(CloudGroupSyncRepository.isPhoneOnlineNow("123", map, nowMs))
-        }
-
-        @Test
         fun `F17_T2_02 CloudGroupSyncRepository deriveGroupJoinCode6 handles empty seed deterministically`() {
             val code = CloudGroupSyncRepository.deriveGroupJoinCode6("")
             assertEquals(6, code.length)
-        }
-
-        @Test
-        fun `F17_T2_03 SplitMateViewModel handleLiveCloudTopicEvent ignores blank topic when called`() = runTest {
-            val vm = SplitMateViewModel(dao = null, ioDispatcher = testDispatcher)
-            vm.handleLiveCloudTopicEvent(context = null, changedTopic = "")
-            assertFalse(vm.uiState.value.isCloudSyncing)
-        }
-
-        @Test
-        fun `F17_T2_04 SplitMateUiState onlineFriendsCount excludes currentUser phone from friend count`() {
-            val nowMs = 1_700_000_000_000L
-            val me = GroupMemberEntity("m_me", "g1", "Akshay", "Akshay", isCurrentUser = true, userPhone = "9876543210")
-            val state = com.splitmate.app.ui.SplitMateUiState(
-                userPhone = "9876543210",
-                groups = listOf(ExpenseGroupEntity("g1", "Trip")),
-                activeGroupId = "g1",
-                members = listOf(me),
-                memberPresenceByPhone = mapOf("9876543210" to nowMs)
-            )
-            assertEquals(0, state.onlineFriendsCount("g1", nowMs))
         }
 
         @Test
@@ -2870,8 +2804,6 @@ class SplitMateV23ExpressiveE2ETest {
         @Test
         fun `T3_12 F17 Cloud Sync Presence x F5 WavyCircularProgressIndicator x F1 Warm Espresso Night`() {
             val nowMs = 1_700_000_000_000L
-            val presence = mapOf("9876543210" to (nowMs - 15_000L))
-            assertTrue(CloudGroupSyncRepository.isPhoneOnlineNow("9876543210", presence, nowMs))
             val palette = WarmEspressoNightPalette
             assertEquals(Color(0xFFF5C451), palette.primary) // v2.4.0 D6 Obsidian Gold
         }

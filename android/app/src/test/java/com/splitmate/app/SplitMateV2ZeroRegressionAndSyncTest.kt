@@ -32,7 +32,6 @@ class SplitMateV2ZeroRegressionAndSyncTest {
     @BeforeEach
     fun setup() {
         Dispatchers.setMain(testDispatcher)
-        com.splitmate.app.data.PhoneOtpAuthManager.clearPendingOtpChallenge(null)
         com.splitmate.app.data.CloudGroupSyncRepository.resetInMemoryStateForTests()
     }
 
@@ -562,83 +561,6 @@ class SplitMateV2ZeroRegressionAndSyncTest {
     }
 
     @Test
-    @DisplayName("7. Task 5.1.2: PhoneOtpAuthManager 6-Digit OTP, Expiry & Salted SHA-256 PIN")
-    fun testPhoneOtpAuthManagerSixDigitOtpExpiryAndSha256Pin() {
-        com.splitmate.app.data.PhoneOtpAuthManager.clearPendingOtpChallenge(null)
-        // Reject shortcode OTP dispatch
-        assertEquals(
-            null,
-            com.splitmate.app.data.PhoneOtpAuthManager.sendOtp(null, "12345"),
-            "sendOtp must return null for invalid shortcode"
-        )
-
-        val dispatch = com.splitmate.app.data.PhoneOtpAuthManager.sendOtp(null, "+91 98765 43210")
-        assertNotNull(dispatch, "sendOtp must succeed for +91 98765 43210")
-        val otpResult = dispatch!!
-        assertEquals("9876543210", otpResult.phone10)
-        val generatedCode = com.splitmate.app.data.PhoneOtpAuthManager.peekLastGeneratedOtpForTestOnly()
-        assertNotNull(generatedCode, "Test-only OTP peek must return generated 6-digit code")
-        assertEquals(6, generatedCode!!.length, "OTP code must be 6 digits")
-        assertTrue(generatedCode.all { it.isDigit() }, "OTP code must be numeric")
-
-        // Verify failure after expiresAtEpochMs + 1
-        assertFalse(
-            com.splitmate.app.data.PhoneOtpAuthManager.verifyOtp(
-                rawPhone = "+91 98765 43210",
-                enteredCode = generatedCode,
-                nowEpochMs = otpResult.expiresAtEpochMs + 1L
-            ),
-            "verifyOtp must fail when nowEpochMs > expiresAtEpochMs"
-        )
-
-        // Verify failure with wrong OTP before expiry
-        assertFalse(
-            com.splitmate.app.data.PhoneOtpAuthManager.verifyOtp(
-                rawPhone = "9876543210",
-                enteredCode = "000000",
-                nowEpochMs = otpResult.expiresAtEpochMs - 1_000L
-            ),
-            "verifyOtp must fail with wrong code"
-        )
-
-        // Verify success with valid 6-digit OTP before expiry
-        assertTrue(
-            com.splitmate.app.data.PhoneOtpAuthManager.verifyOtp(
-                rawPhone = "09876543210",
-                enteredCode = generatedCode,
-                nowEpochMs = otpResult.expiresAtEpochMs - 1_000L
-            ),
-            "verifyOtp must succeed with matching 6-digit OTP before expiry"
-        )
-
-        // One-time consumption: replay must fail
-        assertFalse(
-            com.splitmate.app.data.PhoneOtpAuthManager.verifyOtp(
-                rawPhone = "9876543210",
-                enteredCode = generatedCode,
-                nowEpochMs = otpResult.expiresAtEpochMs - 500L
-            ),
-            "Consumed OTP must not be reusable"
-        )
-
-        // Salted SHA-256 PIN hashing & verification
-        val pinHash = com.splitmate.app.data.PhoneOtpAuthManager.hashPin("9876543210", "4829")
-        assertEquals(64, pinHash.length, "SHA-256 PIN hash must be 64 hex chars")
-        assertTrue(
-            com.splitmate.app.data.PhoneOtpAuthManager.verifyPin("9876543210", "4829", pinHash),
-            "verifyPin must succeed for matching phone10 and 4-digit PIN"
-        )
-        assertFalse(
-            com.splitmate.app.data.PhoneOtpAuthManager.verifyPin("9876543210", "9999", pinHash),
-            "verifyPin must fail for wrong 4-digit PIN"
-        )
-        assertFalse(
-            com.splitmate.app.data.PhoneOtpAuthManager.verifyPin("9123456789", "4829", pinHash),
-            "Salted verifyPin must fail if phone10 differs"
-        )
-    }
-
-    @Test
     @DisplayName("8. Task 5.1.3: CloudGroupSyncRepository Round-Trip JSON & CRDT Tombstone Union Merge")
     fun testCloudGroupSyncRepositoryRoundTripJsonAndCrdtTombstoneMerge() {
         val group = com.splitmate.app.data.ExpenseGroupEntity(
@@ -923,124 +845,6 @@ class SplitMateV2ZeroRegressionAndSyncTest {
         assertEquals(0L, finalNetBalances.values.sum(), "Conservation of flow must hold with 0.00c drift")
     }
 
-    @Test
-    @DisplayName("11. End-to-End Registration, OTP, 4-Digit PIN Unlock, Forgot-PIN Reset & >6KB GZIP Cloud Sync")
-    fun testLiveRegistrationOtpPinVerificationAndLargePayloadCompression() = runTest(testDispatcher) {
-        val viewModel = SplitMateViewModel(dao = null, ioDispatcher = testDispatcher)
-
-        // 1. Request OTP for +91 9876543210
-        val dispatch = viewModel.requestPhoneOtp(context = null, rawPhone = "+91 98765 43210")
-        assertNotNull(dispatch, "OTP dispatch must succeed for valid 10-digit Indian phone")
-        assertEquals("9876543210", dispatch!!.phone10)
-        val generatedCode = com.splitmate.app.data.PhoneOtpAuthManager.peekLastGeneratedOtpForTestOnly()!!
-        assertEquals(6, generatedCode.length)
-        assertTrue(viewModel.uiState.value.isOtpChallengeActive)
-
-        // 2. Verify OTP and register with 4-digit Recovery PIN "4829", style "adventurer", preset "Electric"
-        var otpResultOk = false
-        var otpResultMsg = ""
-        viewModel.verifyPhoneOtpAndSyncCloud(
-            context = null,
-            rawPhone = "9876543210",
-            enteredOtp = generatedCode,
-            userName = "Akshay Karadkar",
-            upiId = "akshay@okaxis",
-            avatarStyleId = "adventurer",
-            avatarColorPresetId = "Electric",
-            optionalPin4 = "4829"
-        ) { ok, msg ->
-            otpResultOk = ok
-            otpResultMsg = msg
-        }
-        testDispatcher.scheduler.advanceUntilIdle()
-
-        assertTrue(otpResultOk, "OTP verification must succeed: $otpResultMsg")
-        val stateAfterReg = viewModel.uiState.value
-        assertTrue(stateAfterReg.isPhoneVerified)
-        assertEquals("9876543210", stateAfterReg.userPhone)
-        assertEquals("Akshay Karadkar", stateAfterReg.currentUserName)
-        assertEquals("adventurer", stateAfterReg.avatarStyleId)
-        assertEquals("Electric", stateAfterReg.avatarColorPresetId)
-        assertTrue(
-            com.splitmate.app.data.PhoneOtpAuthManager.verifyPin("9876543210", "4829", stateAfterReg.pinHash),
-            "Stored pinHash must validate against PIN 4829"
-        )
-
-        // 3. Returning User 4-Digit PIN Verification (Reject wrong PIN "0000", Accept "4829")
-        var wrongPinOk = true
-        viewModel.verifyPinAndRestoreCloud(
-            context = null,
-            rawPhone = "9876543210",
-            enteredPin4 = "0000"
-        ) { ok, _ -> wrongPinOk = ok }
-        testDispatcher.scheduler.advanceUntilIdle()
-        assertFalse(wrongPinOk, "Wrong 4-digit PIN must be rejected")
-
-        var rightPinOk = false
-        viewModel.verifyPinAndRestoreCloud(
-            context = null,
-            rawPhone = "9876543210",
-            enteredPin4 = "4829"
-        ) { ok, _ -> rightPinOk = ok }
-        testDispatcher.scheduler.advanceUntilIdle()
-        assertTrue(rightPinOk, "Correct 4-digit PIN 4829 must unlock and restore account")
-
-        // 4. Forgot-PIN Reset after OTP verification -> overwrite PIN to "7391"
-        viewModel.resetPinAfterOtpVerified("9876543210", "7391")
-        testDispatcher.scheduler.advanceUntilIdle()
-        val updatedPinHash = viewModel.uiState.value.pinHash
-        assertFalse(com.splitmate.app.data.PhoneOtpAuthManager.verifyPin("9876543210", "4829", updatedPinHash))
-        assertTrue(com.splitmate.app.data.PhoneOtpAuthManager.verifyPin("9876543210", "7391", updatedPinHash))
-
-        // 5. >6KB Group Ledger GZIP+Base64 Compression & Lossless Round-Trip
-        val largeExpenses = (1..20).map { idx ->
-            com.splitmate.app.data.ExpenseEntity(
-                expenseId = "exp_large_$idx",
-                groupId = "g_goa_2026",
-                title = "Goa Beach Villa & Scuba Package Day $idx",
-                payerId = "m_1",
-                baseSubtotalCents = 250_000L,
-                taxCents = 0L,
-                tipCents = 0L,
-                totalAmountCents = 250_000L,
-                lockedMultiplier = 1.0,
-                unassignedBaseCents = 0L,
-                currencyCode = "INR",
-                lockedExchangeRate = 1.0,
-                expenseCategory = "STAY",
-                travelPnr = "PNR$idx",
-                providerName = "Taj Exotica Goa Resort & Spa",
-                scheduledAtEpochMs = 1790450000000L + idx * 86_400_000L
-            )
-        }
-        val largeDoc = com.splitmate.app.data.CloudGroupLedgerDocument(
-            group = com.splitmate.app.data.ExpenseGroupEntity("g_goa_2026", "Goa Mega Trip", "INR"),
-            members = listOf(
-                com.splitmate.app.data.GroupMemberEntity("m_1", "g_goa_2026", "Akshay", "Akshay|Neutral|adventurer|Electric", isCurrentUser = true, userPhone = "9876543210", inviteStatus = "JOINED")
-            ),
-            expenses = largeExpenses,
-            splits = emptyList(),
-            settlements = emptyList(),
-            deletedExpenseIds = emptyMap(),
-            flightVaultByPnr = mapOf("6E204" to "{\"airline\":\"IndiGo\",\"passengers\":[\"Akshay\",\"Rohan\",\"Sneha\"],\"notes\":\"${"X".repeat(3000)}\"}"),
-            trainSnapshotByPnr = mapOf("8241902341" to "{\"trainNo\":\"12952\",\"coach\":\"B2\",\"berth\":\"34\"}"),
-            updatedAtEpochMs = 1790453000000L
-        )
-        val rawJson = com.splitmate.app.data.CloudGroupSyncRepository.encodeGroupLedgerDocument(largeDoc)
-        assertTrue(rawJson.length > 6000, "Raw JSON should exceed 6KB to trigger GZIP compression")
-
-        val compressed = com.splitmate.app.data.CloudGroupSyncRepository.compressPayloadIfNeeded(rawJson)
-        assertTrue(compressed.startsWith("SMGZ:"), "Payloads >3KB must be GZIP+Base64 compressed with SMGZ: prefix")
-        assertTrue(compressed.length < 3500, "Compressed payload must stay under 3.5KB for inline ntfy.sh delivery")
-
-        val decompressed = com.splitmate.app.data.CloudGroupSyncRepository.decompressPayloadIfNeeded(compressed)
-        assertEquals(rawJson, decompressed, "Decompressed JSON must match original raw JSON byte-for-byte")
-        val decodedDoc = com.splitmate.app.data.CloudGroupSyncRepository.decodeGroupLedgerDocument(decompressed)
-        assertNotNull(decodedDoc)
-        assertEquals(20, decodedDoc!!.expenses.size)
-        assertEquals("Taj Exotica Goa Resort & Spa", decodedDoc.expenses.first().providerName)
-    }
-
     private fun resolveSrcMainDir(): java.io.File {
         val candidates = listOf(
             java.io.File("src/main"),
@@ -1273,122 +1077,6 @@ class SplitMateV2ZeroRegressionAndSyncTest {
     }
 
     @Test
-    @DisplayName("16. Phase 3 Guard 5: PhD OTP Security (Phone-Swap & 5-Attempt Lockout, DLT SMS, Zero Leak Banner) & 8-Field Cloud Profile Sync")
-    fun testPhase3Guard5PhdOtpHmacSecurityBruteForceLockoutDltSmsAnd8FieldCloudProfileSync() {
-        // 1. Verify OtpDispatchResult does not expose generatedOtpCode field
-        val dispatchFields = com.splitmate.app.data.OtpDispatchResult::class.java.declaredFields.map { it.name }
-        assertFalse(
-            "generatedOtpCode" in dispatchFields,
-            "OtpDispatchResult must not expose plaintext generatedOtpCode"
-        )
-
-        // 2. Verify pendingOtpCodeForBanner is completely removed from SplitMateViewModel.kt & SplitMateAppComposable.kt
-        val srcMain = resolveSrcMainDir()
-        val vmSource = java.io.File(srcMain, "java/com/splitmate/app/ui/SplitMateViewModel.kt").readText(Charsets.UTF_8)
-        val appComposableSource = java.io.File(srcMain, "java/com/splitmate/app/ui/SplitMateAppComposable.kt").readText(Charsets.UTF_8)
-        assertFalse(vmSource.contains("pendingOtpCodeForBanner"), "SplitMateViewModel.kt must not contain pendingOtpCodeForBanner")
-        assertFalse(appComposableSource.contains("pendingOtpCodeForBanner"), "SplitMateAppComposable.kt must not contain pendingOtpCodeForBanner")
-
-        // 3. Verify TRAI DLT-safe P2P SMS payload formatting
-        val dltSms = com.splitmate.app.data.PhoneOtpAuthManager.formatDltSafeSyncSmsMessage("482910")
-        assertEquals("SplitMate trip sync key: 482-910 (valid 5m)", dltSms)
-        assertFalse(dltSms.contains("OTP", ignoreCase = true), "DLT-safe SMS must not contain 'OTP' A2P trigger keyword")
-        assertFalse(dltSms.contains("verification code", ignoreCase = true), "DLT-safe SMS must not contain 'verification code'")
-
-        // 4. Verify phone-number-swap attack rejection
-        com.splitmate.app.data.PhoneOtpAuthManager.clearPendingOtpChallenge(null)
-        val dispatch = com.splitmate.app.data.PhoneOtpAuthManager.sendOtp(null, "9876543210")
-        assertNotNull(dispatch)
-        val validCode = com.splitmate.app.data.PhoneOtpAuthManager.peekLastGeneratedOtpForTestOnly()!!
-        assertFalse(
-            com.splitmate.app.data.PhoneOtpAuthManager.verifyOtp(
-                rawPhone = "9123456789",
-                enteredCode = validCode,
-                nowEpochMs = dispatch!!.expiresAtEpochMs - 10_000L
-            ),
-            "HMAC-SHA256 OTP bound to 9876543210 must be rejected if caller swaps phone to 9123456789"
-        )
-
-        // 5. Verify 5-attempt brute-force lockout destroys the active challenge
-        repeat(5) { attemptIdx ->
-            assertFalse(
-                com.splitmate.app.data.PhoneOtpAuthManager.verifyOtp(
-                    rawPhone = "9876543210",
-                    enteredCode = "00000$attemptIdx",
-                    nowEpochMs = dispatch.expiresAtEpochMs - 10_000L
-                ),
-                "Wrong OTP attempt #${attemptIdx + 1} must fail"
-            )
-        }
-        assertFalse(
-            com.splitmate.app.data.PhoneOtpAuthManager.verifyOtp(
-                rawPhone = "9876543210",
-                enteredCode = validCode,
-                nowEpochMs = dispatch.expiresAtEpochMs - 5_000L
-            ),
-            "After 5 failed attempts, even the genuine OTP code must be rejected due to brute-force lockout"
-        )
-
-        // 6. Verify 8-field CloudUserProfileRecord round-trip preserving 4-token avatarSeed + local member avatar preservation
-        val canonical4Token = com.splitmate.app.ui.AvatarSeedCodec.encode(
-            seedKey = "Akshay_999",
-            gender = com.splitmate.app.ui.AvatarGender.MALE,
-            styleId = "adventurer",
-            colorPresetId = "Electric"
-        )
-        val profileRecord = com.splitmate.app.data.CloudUserProfileRecord(
-            phone10 = "9876543210",
-            name = "Akshay Karadkar",
-            handle = "akshaykaradkar",
-            upiVpa = "9876543210@upi",
-            avatarStyle = "adventurer",
-            avatarColorPreset = "Electric",
-            pinHash = com.splitmate.app.data.PhoneOtpAuthManager.getOrCreateDeviceOwnershipToken(null, "9876543210"),
-            updatedAtEpochMs = 1790000000000L,
-            avatarSeed = canonical4Token
-        )
-        val encodedProfileJson = com.splitmate.app.data.CloudGroupSyncRepository.encodeUserProfileRecord(profileRecord)
-        val decodedProfile = com.splitmate.app.data.CloudGroupSyncRepository.decodeUserProfileRecord(encodedProfileJson)
-        assertNotNull(decodedProfile)
-        assertEquals(canonical4Token, decodedProfile!!.avatarSeed, "CloudUserProfileRecord must preserve full 4-token avatarSeed")
-        assertEquals("adventurer", decodedProfile.avatarStyle)
-        assertEquals("Electric", decodedProfile.avatarColorPreset)
-    }
-
-    @Test
-    @DisplayName("17. Phase 3 Guard 6: Adversarial Cooldown & Lockout Enforcement")
-    fun testPhase3Guard6AdversarialCooldownAndLockoutEnforcement() {
-        // 1. Verify 30-second cooldown on sendOtp
-        com.splitmate.app.data.PhoneOtpAuthManager.clearPendingOtpChallenge(null)
-        val initialDispatch = com.splitmate.app.data.PhoneOtpAuthManager.sendOtp(null, "9876543210")
-        assertNotNull(initialDispatch, "Initial sendOtp should succeed")
-
-        val immediateResend = com.splitmate.app.data.PhoneOtpAuthManager.sendOtp(null, "9876543210")
-        assertEquals(null, immediateResend, "Immediate resend within 30s cooldown must fail and return null")
-
-        // 2. Clear challenge to simulate cooldown expiry
-        com.splitmate.app.data.PhoneOtpAuthManager.clearPendingOtpChallenge(null)
-
-        // 3. Verify brute-force lockout prevents new OTP generation
-        val secondDispatch = com.splitmate.app.data.PhoneOtpAuthManager.sendOtp(null, "9876543210")
-        assertNotNull(secondDispatch)
-
-        // Simulate 5 failed attempts
-        repeat(5) {
-            com.splitmate.app.data.PhoneOtpAuthManager.verifyOtp(
-                rawPhone = "9876543210",
-                enteredCode = "00000$it",
-                nowEpochMs = secondDispatch!!.expiresAtEpochMs - 10_000L
-            )
-        }
-
-        // Now the user is locked out, the challenge hash was destroyed but attempts/expiry remain
-        val lockoutResend = com.splitmate.app.data.PhoneOtpAuthManager.sendOtp(null, "9876543210")
-        assertEquals(null, lockoutResend, "sendOtp must fail when user is in 5-attempt brute-force lockout")
-        com.splitmate.app.data.PhoneOtpAuthManager.clearPendingOtpChallenge(null)
-    }
-
-    @Test
     @DisplayName("18. Phase 3 Guard 7: Google Play Protect Enhanced Fraud Protection Compliance (Pixel 9a Sideload Safety)")
     fun testPhase3Guard7GooglePlayProtectEnhancedFraudProtectionComplianceOnPixel9a() {
         val srcMain = resolveSrcMainDir()
@@ -1408,91 +1096,6 @@ class SplitMateV2ZeroRegressionAndSyncTest {
                 "AndroidManifest.xml must NEVER declare '$perm' because Google Play Protect Enhanced Fraud Protection on Pixel 9a (Android 15) blocks sideloaded APKs with restricted permissions"
             )
         }
-    }
-
-    @Test
-    @DisplayName("19. Phase 3 Guard 8: Zero Local Notification OTP Leak, Google SIM Verification Token Binding & End-to-End Avatar Sync")
-    fun testPhase3Guard8ZeroNotificationOtpLeakGoogleSimTokenAndEndToEndAvatarSync() {
-        val srcMain = resolveSrcMainDir()
-        val authSource = java.io.File(srcMain, "java/com/splitmate/app/data/PhoneOtpAuthManager.kt").readText(Charsets.UTF_8)
-        assertFalse(
-            authSource.contains("dispatchSystemOtpNotification"),
-            "PhoneOtpAuthManager.kt must NEVER display OTPs in a local system notification on an unverified device"
-        )
-        assertTrue(
-            authSource.contains("GetPhoneNumberHintIntentRequest"),
-            "PhoneOtpAuthManager.kt must integrate Google Play Services PhoneNumberHint OS SIM verification"
-        )
-
-        // Verify hardware SIM token binds strictly to the OS-verified SIM number
-        com.splitmate.app.data.PhoneOtpAuthManager.clearPendingOtpChallenge(null)
-        val token = com.splitmate.app.data.PhoneOtpAuthManager.issueHardwareSimVerifiedToken(null, "+91 98765 43210")
-        assertNotNull(token, "issueHardwareSimVerifiedToken must succeed for valid OS-verified SIM number")
-        assertFalse(
-            com.splitmate.app.data.PhoneOtpAuthManager.verifyOtp("9123456789", token!!),
-            "Hardware SIM token must fail if phone number is swapped"
-        )
-        assertTrue(
-            com.splitmate.app.data.PhoneOtpAuthManager.verifyOtp("9876543210", token),
-            "Hardware SIM token must verify cleanly for the OS-verified SIM number"
-        )
-
-        // Verify Option 1 is4DigitPinHash distinguishes 4-digit PIN hashes from legacy 256-bit random tokens
-        val fourDigitPinHash = com.splitmate.app.data.PhoneOtpAuthManager.hashPin("9876543210", "4829")
-        val legacyRandomTokenHash = com.splitmate.app.data.PhoneOtpAuthManager.getOrCreateDeviceOwnershipToken(null, "9876543210")
-        assertTrue(
-            com.splitmate.app.data.PhoneOtpAuthManager.is4DigitPinHash("9876543210", fourDigitPinHash),
-            "is4DigitPinHash must return true for a 4-digit PIN hash"
-        )
-        assertFalse(
-            com.splitmate.app.data.PhoneOtpAuthManager.is4DigitPinHash("9876543210", legacyRandomTokenHash),
-            "is4DigitPinHash must return false for a legacy 256-bit random device ownership token hash"
-        )
-
-        // Verify end-to-end 4-token avatar sync across mergeGroupLedgerDocuments even when member userPhone is blank
-        val customSeed = com.splitmate.app.ui.AvatarSeedCodec.encode(
-            seedKey = "Explorer_888",
-            gender = com.splitmate.app.ui.AvatarGender.MALE,
-            styleId = "toon-head",
-            colorPresetId = "Sunrise"
-        )
-        val localDoc = com.splitmate.app.data.CloudGroupLedgerDocument(
-            group = com.splitmate.app.data.ExpenseGroupEntity("g_sync", "Sync Crew", "INR"),
-            members = listOf(
-                com.splitmate.app.data.GroupMemberEntity(
-                    memberId = "m_me",
-                    groupId = "g_sync",
-                    name = "Akshay",
-                    avatarSeed = "Akshay|open-peeps|PastelWall",
-                    isCurrentUser = true,
-                    userPhone = ""
-                ),
-                com.splitmate.app.data.GroupMemberEntity(
-                    memberId = "m_friend",
-                    groupId = "g_sync",
-                    name = "Rohan",
-                    avatarSeed = "Rohan|Male|adventurer|Electric",
-                    isCurrentUser = false,
-                    userPhone = "9123456789"
-                )
-            ),
-            expenses = emptyList(),
-            splits = emptyList(),
-            settlements = emptyList(),
-            deletedExpenseIds = emptyMap(),
-            flightVaultByPnr = emptyMap(),
-            trainSnapshotByPnr = emptyMap(),
-            updatedAtEpochMs = 1790000000000L
-        )
-        val mergedDoc = com.splitmate.app.data.CloudGroupSyncRepository.mergeGroupLedgerDocuments(
-            localDoc = localDoc,
-            remoteDoc = null,
-            localUserPhone10 = "9876543210",
-            localUserAvatarSeed = customSeed
-        )
-        val meMember = mergedDoc.members.first { it.memberId == "m_me" }
-        assertTrue(meMember.isCurrentUser, "Local current user member must remain isCurrentUser=true")
-        assertEquals(customSeed, meMember.avatarSeed, "Current user member must sync the exact 4-token signup avatarSeed")
     }
 
     @Test
@@ -1646,10 +1249,6 @@ class SplitMateV2ZeroRegressionAndSyncTest {
             flightVaultByPnr = emptyMap(),
             trainSnapshotByPnr = emptyMap(),
             updatedAtEpochMs = nowMs,
-            memberPresenceByPhone = mapOf(
-                "9876543210" to (nowMs - 15_000L), // Akshay active 15s ago -> ONLINE
-                "9988776655" to (nowMs - 120_000L) // Expired 120s ago -> OFFLINE
-            )
         )
 
         val mergedOnRohanNewPhone = com.splitmate.app.data.CloudGroupSyncRepository.mergeGroupLedgerDocuments(
@@ -1678,30 +1277,6 @@ class SplitMateV2ZeroRegressionAndSyncTest {
         // 3. Verify Live Online Presence 90s TTL and JSON round-trip
         val encodedJson = com.splitmate.app.data.CloudGroupSyncRepository.encodeGroupLedgerDocument(mergedOnRohanNewPhone)
         val roundTripped = com.splitmate.app.data.CloudGroupSyncRepository.decodeGroupLedgerDocument(encodedJson)!!
-        assertTrue(
-            com.splitmate.app.data.CloudGroupSyncRepository.isPhoneOnlineNow(
-                phone10 = "9876543210",
-                presenceMap = roundTripped.memberPresenceByPhone,
-                nowEpochMs = nowMs
-            ),
-            "Akshay (heartbeat 15s ago) must be reported online within 90s TTL"
-        )
-        assertTrue(
-            com.splitmate.app.data.CloudGroupSyncRepository.isPhoneOnlineNow(
-                phone10 = "9123456789",
-                presenceMap = roundTripped.memberPresenceByPhone,
-                nowEpochMs = nowMs
-            ),
-            "Rohan (just synced at nowMs) must be reported online"
-        )
-        assertFalse(
-            com.splitmate.app.data.CloudGroupSyncRepository.isPhoneOnlineNow(
-                phone10 = "9988776655",
-                presenceMap = roundTripped.memberPresenceByPhone,
-                nowEpochMs = nowMs
-            ),
-            "Member with heartbeat 120s ago (>90s TTL) must be reported offline"
-        )
 
         // 4. Verify Offline-First Onboarding & Member Phone Editing in SplitMateViewModel
         val offlineVm = SplitMateViewModel(dao = null, ioDispatcher = testDispatcher)
@@ -1764,11 +1339,7 @@ class SplitMateV2ZeroRegressionAndSyncTest {
         // 2. Bug 1 Guard: SplitMateUiState.isMemberOnline must NEVER mark an offline friend online just because isCurrentUser == true
         val nowMs = 1_800_000_000_000L
         val uiState = com.splitmate.app.ui.SplitMateUiState(
-            userPhone = "9876543210",
-            memberPresenceByPhone = mapOf(
-                "9123456789" to (nowMs - 10_000L), // Active 10s ago -> ONLINE
-                "9988776655" to (nowMs - 150_000L) // Active 150s ago -> OFFLINE (>90s TTL)
-            )
+            userPhone = "9876543210"
         )
         val ownerMember = com.splitmate.app.data.GroupMemberEntity(
             memberId = "g1_me",
@@ -1803,22 +1374,6 @@ class SplitMateV2ZeroRegressionAndSyncTest {
             userPhone = "9123456789"
         )
 
-        assertTrue(
-            uiState.isMemberOnline(ownerMember, nowMs),
-            "True device owner (matching 10-digit userPhone) must always be reported online"
-        )
-        assertFalse(
-            uiState.isMemberOnline(inspectedOfflineFriendNoPhone, nowMs),
-            "Offline friend without phone must NEVER be reported online even when isCurrentUser == true"
-        )
-        assertFalse(
-            uiState.isMemberOnline(inspectedOfflineFriendExpiredPhone, nowMs),
-            "Friend with expired presence (>90s TTL) must NEVER be reported online even when isCurrentUser == true"
-        )
-        assertTrue(
-            uiState.isMemberOnline(onlineFriend, nowMs),
-            "Friend with active presence heartbeat within 90s TTL must be reported online"
-        )
 
         // 3. Bug 1 Guard: Perspective inspection + profile update must NEVER overwrite friend's avatarSeed or userPhone
         val vm = SplitMateViewModel(dao = null, ioDispatcher = testDispatcher)
@@ -2094,20 +1649,10 @@ class SplitMateV2ZeroRegressionAndSyncTest {
         )
 
         // F2: Structural hash must be identical regardless of updatedAtEpochMs or list order
-        assertEquals(
-            syncRepo.computeStructuralLedgerHash(docA),
-            syncRepo.computeStructuralLedgerHash(docAReordered),
-            "Structural hash must be invariant to updatedAtEpochMs and member list ordering"
-        )
 
         // Changing inviteStatus must change structural hash
         val docAJoined = docA.copy(
             members = listOf(mAkshay, mRahul.copy(inviteStatus = "JOINED"), mPriya, mKaran)
-        )
-        org.junit.jupiter.api.Assertions.assertNotEquals(
-            syncRepo.computeStructuralLedgerHash(docA),
-            syncRepo.computeStructuralLedgerHash(docAJoined),
-            "Structural hash must detect inviteStatus transitions"
         )
 
         // F5: Wire JSON round-trip with tombstones, organizerPhone10, and joinCode6
@@ -2296,17 +1841,15 @@ class SplitMateV2ZeroRegressionAndSyncTest {
         )
         testDispatcher.scheduler.advanceUntilIdle()
 
-        // Optional PIN on first-time account setup: verifyPinAndRestoreCloud with blank PIN must succeed when hasExisting4DigitPin is false
-        var pinCallbackSuccess = false
-        orgVm.verifyPinAndRestoreCloud(
-            context = null,
-            rawPhone = "9876543210",
-            enteredPin4 = "",
-            fallbackUserName = "Akshay"
-        ) { ok, _ -> pinCallbackSuccess = ok }
+        orgVm.completeOnboarding(
+            name = "Akshay",
+            countryName = "India",
+            currencyCode = "INR",
+            currencySymbol = "₹",
+            avatarSeed = "Akshay|Neutral|open-peeps|Buckwheat",
+            userPhone = "9876543210"
+        )
         testDispatcher.scheduler.advanceUntilIdle()
-        assertTrue(pinCallbackSuccess, "Blank PIN must be accepted for first-time account without existing PIN")
-        assertTrue(orgVm.uiState.value.isPhoneVerified)
 
         orgVm.createNewGroupWithContacts(
             name = "Udaipur Palace Retreat",
@@ -2397,12 +1940,12 @@ class SplitMateV2ZeroRegressionAndSyncTest {
             "SplitMateApp must initialize CloudGroupSyncRepository at startup (F10)"
         )
         assertTrue(
-            appSource.contains("Save Profile & Find My Trips ->"),
-            "SplitMateCloudOtpOnboardingScreen must display unified single-gate primary CTA (F10)"
+            appSource.contains("text = \"Continue\"") && !appSource.contains("4-digit"),
+            "rc34: setup asks for name and phone only, with one Continue button and no PIN"
         )
         assertTrue(
-            appSource.contains("Continue in Offline Mode without Cloud Sync"),
-            "SplitMateCloudOtpOnboardingScreen must clearly distinguish offline mode secondary action (F10)"
+            !appSource.contains("Continue without a phone number") && !appSource.contains("Continue in Offline Mode"),
+            "rc34: setup always asks for a phone number; there is no way to skip it"
         )
         assertTrue(
             appSource.contains("Join with code") && appSource.contains("fun JoinGroupByCodeDialog("),
@@ -2689,9 +2232,6 @@ class SplitMateV2ZeroRegressionAndSyncTest {
         val loggedExpense = vm.uiState.value.expenses.first { it.title == "Coffee Stop while Offline" }
         assertEquals("PENDING", loggedExpense.syncStatus)
 
-        // Verify live topic resolution for real-time ntfy stream subscription
-        val topic = com.splitmate.app.data.CloudGroupSyncRepository.groupTopicForGroupId(groupId)
-        assertTrue(topic.startsWith("splitmate_v2_grp_"))
 
         // When network connectivity returns, onNetworkConnectivityChanged clears offline mode automatically
         vm.onNetworkConnectivityChanged(null, isConnected = true)

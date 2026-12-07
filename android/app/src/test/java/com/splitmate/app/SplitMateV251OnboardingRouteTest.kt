@@ -57,12 +57,10 @@ class SplitMateV251OnboardingRouteTest {
     @Before
     fun setup() {
         CloudGroupSyncRepository.resetInMemoryStateForTests()
-        CloudGroupSyncRepository.ntfyDisabledForTests = true
     }
 
     @After
     fun tearDown() {
-        CloudGroupSyncRepository.ntfyDisabledForTests = false
         CloudGroupSyncRepository.resetInMemoryStateForTests()
         openDbs.forEach { it.close() }
         openDbs.clear()

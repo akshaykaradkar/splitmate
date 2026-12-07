@@ -17,6 +17,7 @@ import org.junit.After
 import org.junit.Before
 import org.junit.Test
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.runner.RunWith
@@ -46,7 +47,6 @@ class SplitMateV250CloudPipelineTest {
     @Before
     fun setup() {
         CloudGroupSyncRepository.resetInMemoryStateForTests()
-        CloudGroupSyncRepository.ntfyDisabledForTests = true
         CloudGroupSyncRepository.init(context)
         server = FakeCloudServer()
         gateway = FakeCloudLedgerGateway(server)
@@ -54,7 +54,6 @@ class SplitMateV250CloudPipelineTest {
 
     @After
     fun tearDown() {
-        CloudGroupSyncRepository.ntfyDisabledForTests = false
         CloudGroupSyncRepository.resetInMemoryStateForTests()
         openDbs.forEach { it.close() }
         openDbs.clear()
@@ -226,5 +225,40 @@ class SplitMateV250CloudPipelineTest {
             isLocalMutation = false
         )
         assertEquals(0, server.writeCount)
+    }
+
+    // ---- rc34: Firebase is the only sync ---------------------------------------------------------
+
+    @Test
+    fun `PL_06 a change stays marked as waiting while signed out and is cleared once Firebase accepts it`() = runBlocking {
+        val dao = newDb()
+        seedGroupAndMembers(dao, withPendingExpense = true)
+        CloudGroupSyncRepository.cloudLedger = null
+        CloudGroupSyncRepository.syncGroupWithCloud(
+            context = context, dao = dao, groupId = groupId,
+            localUserPhone10 = phoneA, localUserName = "Alice", isLocalMutation = true
+        )
+        assertTrue(CloudGroupSyncRepository.isGroupPendingCloudPush(context, groupId), "Nothing was uploaded, so it must stay waiting")
+        assertEquals(0L, CloudGroupSyncRepository.lastConfirmedInSyncEpoch(groupId))
+
+        CloudGroupSyncRepository.cloudLedger = CloudLedgerBridge(gateway)
+        CloudGroupSyncRepository.syncGroupWithCloud(
+            context = context, dao = dao, groupId = groupId,
+            localUserPhone10 = phoneA, localUserName = "Alice", isLocalMutation = false
+        )
+        assertFalse(CloudGroupSyncRepository.isGroupPendingCloudPush(context, groupId))
+        assertEquals("SYNCED", dao.getExpensesForGroup(groupId).single().syncStatus)
+        assertTrue(CloudGroupSyncRepository.lastConfirmedInSyncEpoch(groupId) > 0L)
+    }
+
+    @Test
+    fun `PL_07 the old sync server, the PIN and the sign-in code are gone from the app code`() {
+        val root = java.io.File("src/main")
+        val banned = listOf("ntfy.sh", "splitmate_v2_grp_", "splitmate_v2_idx_", "splitmate_v2_u_", "splitmate_v2_otp", "PhoneOtpAuthManager", "verifyPinAndRestoreCloud", "isMemberOnline")
+        val hits = root.walkTopDown()
+            .filter { it.isFile && (it.extension == "kt" || it.extension == "xml") }
+            .flatMap { f -> banned.filter { f.readText().contains(it) }.map { "${f.name}: $it" } }
+            .toList()
+        assertTrue(hits.isEmpty(), "Still present: $hits")
     }
 }

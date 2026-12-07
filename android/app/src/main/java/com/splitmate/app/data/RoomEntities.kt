@@ -314,7 +314,7 @@ data class TripGuidePackEntity(
  *   is only ever a stay that somebody explicitly shared.
  * - `stayLocalJson`: this device's OWN stay pin. LOCAL-ONLY: it is never synced unless
  *   [shareStay] is true (decision #14: sharing is off by default, opt-in per trip).
- * - `lastSyncMessageId`: last ntfy message id consumed from the group's plan topic (`since=` cursor).
+ * - `lastSyncMessageId`: unused since rc34 (was the cursor of the old plan sync); the column is kept so the database needs no migration.
  * - `pendingPush`: local changes not yet published to the plan topic.
  * - Cascade-deleted with its group (FK ON DELETE CASCADE + explicit delete in `deleteGroupCascade`).
  */

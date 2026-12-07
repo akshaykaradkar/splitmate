@@ -53,18 +53,17 @@ fun SyncStatusSummary.heroLabel(): String = when (this) {
     SyncStatusSummary.Synced -> "All synced"
 }
 
+/**
+ * rc34: [syncOn] is true only with a phone number and Google sign-in. Without both nothing leaves
+ * this phone, so the pill says so instead of counting changes that are not going anywhere.
+ */
 fun SyncStatusSummary.pillLabel(
-    onlineFriends: Int,
-    hasCloudPhone: Boolean
+    syncOn: Boolean
 ): String = when (this) {
     SyncStatusSummary.Syncing -> "Syncing"
-    is SyncStatusSummary.Offline -> if (waiting > 0) "$waiting waiting" else "Offline"
-    is SyncStatusSummary.Waiting -> "$count waiting"
-    SyncStatusSummary.Synced -> when {
-        onlineFriends > 0 -> "$onlineFriends online"
-        hasCloudPhone -> "Synced"
-        else -> "Works offline"
-    }
+    is SyncStatusSummary.Offline -> if (waiting > 0 && syncOn) "$waiting waiting" else "Offline"
+    is SyncStatusSummary.Waiting -> if (syncOn) "$count waiting" else "Works offline"
+    SyncStatusSummary.Synced -> if (syncOn) "Synced" else "Works offline"
 }
 
 fun routeAfterOnboarding(

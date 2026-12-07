@@ -7,7 +7,6 @@ import com.splitmate.app.data.guide.CoordinatePrecision
 import com.splitmate.app.data.guide.StayPin
 import com.splitmate.app.data.guide.TripGuideRepository
 import com.splitmate.app.data.guide.sync.CloudPlanSyncTransport
-import com.splitmate.app.data.guide.sync.NtfyPlanMessage
 import com.splitmate.app.guide.vm.GuideVmFixtures.GROUP
 import com.splitmate.app.guide.vm.GuideVmFixtures.HAMPI_QID
 import com.splitmate.app.guide.vm.GuideVmFixtures.MEMBER
@@ -34,12 +33,11 @@ class CloudPlanSyncTransportTest {
     private val dispatcher = StandardTestDispatcher()
     private val server = FakeCloudServer()
 
-    /** One phone: its own local plan store, its own old-topic stand-in, its own Firebase connection. */
-    private inner class Phone(uid: String?, legacyWorks: Boolean = false) {
+    /** One phone: its own local plan store and its own Firebase connection. */
+    private inner class Phone(uid: String?) {
         val g = GuideTestGraph(dispatcher)
         val gateway: CloudLedgerGateway? = uid?.let { FakeCloudLedgerGateway(server, it) }
         val transport = CloudPlanSyncTransport(
-            legacy = g.transport.also { if (!legacyWorks) it.publishResult = null },
             cloud = { gateway },
             shareStayForGroup = { gid -> g.store.isShareStay(gid) },
             nowMs = { g.now }
@@ -53,13 +51,13 @@ class CloudPlanSyncTransportTest {
     private fun serverPlanJson(): String? = server.records(GROUP)[CloudPlanSyncTransport.PLAN_PATH]?.fields?.get("j") as? String
 
     @Test
-    fun `PL_01 a plan made on one phone reaches the other through Firebase with the old topic down`() = runTest(dispatcher) {
+    fun `PL_01 a plan made on one phone reaches the other through Firebase`() = runTest(dispatcher) {
         val a = Phone("uid_a")
         val b = Phone("uid_b")
         a.repo.setDestination(GROUP, HAMPI_QID, REV_1, MEMBER)
         a.repo.togglePin(GROUP, virupaksha.id, MEMBER)
 
-        assertTrue(a.repo.publishIfNeeded(GROUP), "Firebase alone must be enough to count as published")
+        assertTrue(a.repo.publishIfNeeded(GROUP))
         assertFalse(a.g.local.manifests.value.getValue(GROUP).pendingPush)
         assertTrue(serverPlanJson()!!.contains(HAMPI_QID))
 
@@ -96,17 +94,17 @@ class CloudPlanSyncTransportTest {
     }
 
     @Test
-    fun `PL_04 signed out the plan uses the old topic only and nothing is written to Firebase`() = runTest(dispatcher) {
-        val a = Phone(uid = null, legacyWorks = true)
+    fun `PL_04 signed out the plan stays waiting and nothing is written to Firebase`() = runTest(dispatcher) {
+        val a = Phone(uid = null)
         a.repo.setDestination(GROUP, HAMPI_QID, REV_1, MEMBER)
-        assertTrue(a.repo.publishIfNeeded(GROUP))
-        assertEquals(1, a.g.transport.published.size)
+        assertFalse(a.repo.publishIfNeeded(GROUP))
+        assertTrue(a.g.local.manifests.value.getValue(GROUP).pendingPush)
         assertNull(serverPlanJson())
         assertFalse(a.transport.hasUnseenCloudPlan(GROUP))
     }
 
     @Test
-    fun `PL_05 with both ways failing the plan stays waiting to be sent`() = runTest(dispatcher) {
+    fun `PL_05 when Firebase rejects the plan it stays waiting to be sent`() = runTest(dispatcher) {
         val a = Phone("uid_a")
         server.failingPaths += CloudPlanSyncTransport.PLAN_PATH
         a.repo.setDestination(GROUP, HAMPI_QID, REV_1, MEMBER)
@@ -149,17 +147,5 @@ class CloudPlanSyncTransportTest {
         )
         assertEquals("", a.transport.publish(GROUP, withStay))
         assertFalse(serverPlanJson()!!.contains("Secret Homestay"))
-    }
-
-    @Test
-    fun `PL_08 a Firebase plan never moves the old topic's cursor and old messages still arrive`() = runTest(dispatcher) {
-        val a = Phone("uid_a")
-        val b = Phone("uid_b")
-        a.transport.publish(GROUP, manifest(pinned = mapOf(virupaksha.id to NOW)))
-        b.g.transport.inbox = listOf(NtfyPlanMessage(manifest(pinned = mapOf(hemakuta.id to NOW)), "m1", NOW / 1000))
-
-        val merged = b.repo.syncPlan(GROUP, emptySet())!!
-        assertTrue(virupaksha.id in merged.pinned && hemakuta.id in merged.pinned)
-        assertEquals("m1", b.g.local.manifests.value.getValue(GROUP).lastSyncMessageId)
     }
 }

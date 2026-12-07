@@ -3,7 +3,6 @@ package com.splitmate.app.guide.vm
 import com.splitmate.app.data.guide.BookingDestinationSuggestions
 import com.splitmate.app.data.guide.MapShareTextDetector
 import com.splitmate.app.data.guide.TripGuideServices
-import com.splitmate.app.data.guide.sync.NtfyPlanManifestSync
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -91,14 +90,6 @@ class TripGuideHelpersTest {
     }
 
     // ---- TripGuideServices hooks (pure parts only) -----------------------------------------------
-
-    @Test
-    fun `plan topics are distinguished from ledger topics`() {
-        assertTrue(TripGuideServices.isPlanTopic(NtfyPlanManifestSync.TOPIC_PREFIX + "abc123"))
-        assertFalse(TripGuideServices.isPlanTopic("splitmate_v2_grp_abc123"))
-        assertFalse(TripGuideServices.isPlanTopic("splitmate_v2_idx_9876543210"))
-        assertFalse(TripGuideServices.isPlanTopic(null))
-    }
 
     @Test
     fun `shared stay text is trimmed, capped and blank text ignored`() {

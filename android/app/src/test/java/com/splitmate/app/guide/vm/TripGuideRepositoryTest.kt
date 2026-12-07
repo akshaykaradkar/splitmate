@@ -4,8 +4,7 @@ import com.splitmate.app.data.guide.BuildOutcome
 import com.splitmate.app.data.guide.ResolveOutcome
 import com.splitmate.app.data.guide.TripGuideRepository
 import com.splitmate.app.data.guide.content.GuideContentException
-import com.splitmate.app.data.guide.sync.NtfyPlanManifestSync
-import com.splitmate.app.data.guide.sync.NtfyPlanMessage
+import com.splitmate.app.data.guide.sync.PlanSyncMessage
 import com.splitmate.app.data.guide.sync.PlanManifestMerger
 import com.splitmate.app.guide.vm.GuideVmFixtures.DAY
 import com.splitmate.app.guide.vm.GuideVmFixtures.GROUP
@@ -207,12 +206,14 @@ class TripGuideRepositoryTest {
     }
 
     @Test
-    fun `unchanged manifest is republished only after the 6 h window`() = runTest(dispatcher) {
+    fun `unchanged manifest is never published again, a changed one is`() = runTest(dispatcher) {
         repo.setDestination(GROUP, HAMPI_QID, REV_1, MEMBER)
         assertTrue(repo.publishIfNeeded(GROUP))
         g.now += 60_000
         assertFalse(repo.publishIfNeeded(GROUP))
-        g.now += NtfyPlanManifestSync.REPUBLISH_INTERVAL_MS
+        g.now += 7L * 60L * 60L * 1000L
+        assertFalse(repo.publishIfNeeded(GROUP), "rc34: no timed re-publish; Firebase keeps the plan")
+        repo.togglePin(GROUP, virupaksha.id, MEMBER)
         assertTrue(repo.publishIfNeeded(GROUP))
         assertEquals(2, g.transport.published.size)
     }
@@ -228,8 +229,8 @@ class TripGuideRepositoryTest {
     @Test
     fun `syncPlan polls from the stored cursor, merges, and does not echo an in-sync manifest`() = runTest(dispatcher) {
         g.transport.inbox = listOf(
-            NtfyPlanMessage(manifest(rev = REV_1), "m1", NOW / 1000 - 60),
-            NtfyPlanMessage(manifest(rev = REV_1, pinned = mapOf(virupaksha.id to NOW - 1_000)), "m2", NOW / 1000)
+            PlanSyncMessage(manifest(rev = REV_1), "m1", NOW / 1000 - 60),
+            PlanSyncMessage(manifest(rev = REV_1, pinned = mapOf(virupaksha.id to NOW - 1_000)), "m2", NOW / 1000)
         )
         val merged = repo.syncPlan(GROUP, emptySet())!!
         assertEquals(listOf<String?>(null), g.transport.fetchCursors)
@@ -245,7 +246,7 @@ class TripGuideRepositoryTest {
     @Test
     fun `local edits not yet on the topic are still published after a sync`() = runTest(dispatcher) {
         repo.togglePin(GROUP, virupaksha.id, MEMBER)
-        g.transport.inbox = listOf(NtfyPlanMessage(manifest(rev = REV_1), "m1", NOW / 1000))
+        g.transport.inbox = listOf(PlanSyncMessage(manifest(rev = REV_1), "m1", NOW / 1000))
         repo.syncPlan(GROUP, emptySet())
         assertTrue(g.local.manifests.value.getValue(GROUP).pendingPush)
         assertTrue(repo.publishIfNeeded(GROUP))
@@ -264,7 +265,7 @@ class TripGuideRepositoryTest {
         assertEquals(NOW - 2 * DAY, pinned.updatedAtEpochMs, "place edits keep the LWW header")
 
         // A peer switched the trip to Hampi a day ago (newer than our destination choice).
-        g.transport.inbox = listOf(NtfyPlanMessage(manifest(rev = REV_1, updatedAt = NOW - DAY), "m9", NOW / 1000))
+        g.transport.inbox = listOf(PlanSyncMessage(manifest(rev = REV_1, updatedAt = NOW - DAY), "m9", NOW / 1000))
         val merged = repo.syncPlan(GROUP, emptySet())!!
         assertEquals(HAMPI_QID, merged.destinationQid)
         assertEquals(REV_1, merged.wikivoyageRevisionId)

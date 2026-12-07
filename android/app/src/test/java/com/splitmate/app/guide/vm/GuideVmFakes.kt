@@ -24,7 +24,7 @@ import com.splitmate.app.data.guide.StayResolution
 import com.splitmate.app.data.guide.TripGuideEnvironment
 import com.splitmate.app.data.guide.TripGuideRepository
 import com.splitmate.app.data.guide.WikivoyageRef
-import com.splitmate.app.data.guide.sync.NtfyPlanMessage
+import com.splitmate.app.data.guide.sync.PlanSyncMessage
 import com.splitmate.app.data.guide.sync.TripGuideLocalSource
 import com.splitmate.app.data.guide.sync.TripGuideStore
 import kotlinx.coroutines.CompletableDeferred
@@ -200,12 +200,12 @@ class FakeGeocoder : StayGeocoder {
 }
 
 class FakeTransport : PlanSyncTransport {
-    var inbox: List<NtfyPlanMessage> = emptyList()
+    var inbox: List<PlanSyncMessage> = emptyList()
     val fetchCursors = mutableListOf<String?>()
     val published = mutableListOf<PlanManifest>()
     var publishResult: String? = "abc123XYZ"
 
-    override suspend fun fetchAll(groupId: String, sinceMessageId: String?): List<NtfyPlanMessage> {
+    override suspend fun fetchAll(groupId: String, sinceMessageId: String?): List<PlanSyncMessage> {
         fetchCursors += sinceMessageId
         val out = inbox
         inbox = emptyList()
