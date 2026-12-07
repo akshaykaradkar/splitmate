@@ -2549,8 +2549,9 @@ class SplitMateViewModel(
         val cleanGroup = name.toSmartTitleCase().ifEmpty { "New Group" }
         val cleanIcon = iconName.trim().ifEmpty { "Flight" }
         val baseSeedId = com.splitmate.app.data.SplitMateIds.newId("g", nowMs)
-        val joinCode6 = com.splitmate.app.data.CloudGroupSyncRepository.deriveGroupJoinCode6(baseSeedId)
-        val groupId = "${baseSeedId}_$joinCode6"
+        // rc35: a random code that is not part of the trip ID and cannot be worked out from it.
+        val joinCode6 = com.splitmate.app.data.CloudGroupSyncRepository.newRandomJoinCode6()
+        val groupId = baseSeedId
         val newGroup = ExpenseGroupEntity(
             groupId = groupId,
             name = cleanGroup,

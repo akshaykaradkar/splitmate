@@ -906,4 +906,189 @@ class SplitMateV250CloudRestoreJoinLeaveTest {
         assertEquals(2, dao.getSplitsForGroup(gid).count { it.expenseId == "exp_live" })
         assertEquals(0, server.writeCount, "Receiving a change must not upload anything back")
     }
+
+    // ---- Android restored an old backup of the app, then Firebase has newer data ------------------
+
+    /** A phone that holds the trip as it was when the backup was taken. */
+    private suspend fun phoneCopy(): SplitMateDao {
+        val dao = newDb()
+        CloudGroupSyncRepository.restoreAndSyncAllForVerifiedPhone(context, dao, phoneB, forceCloudDiscovery = true)
+        return dao
+    }
+
+    /** Reinstall: nothing in memory, the app's saved notes are the old ones (none about later changes). */
+    private fun reinstallFromOldBackup() {
+        CloudGroupSyncRepository.resetInMemoryStateForTests()
+        listOf("splitmate_v2_tombstones", "splitmate_v2_sync_meta").forEach {
+            context.getSharedPreferences(it, Context.MODE_PRIVATE).edit().clear().commit()
+        }
+        CloudGroupSyncRepository.init(context)
+        gateway = FakeCloudLedgerGateway(server, "uid_b")
+        CloudGroupSyncRepository.cloudLedger = CloudLedgerBridge(gateway)
+    }
+
+    private fun startAsBob() {
+        gateway.uid = "uid_b"
+        CloudGroupSyncRepository.cloudLedger = CloudLedgerBridge(gateway)
+    }
+
+    private suspend fun editTotal(dao: SplitMateDao, gid: String, totalCents: Long) {
+        val exp = dao.getExpensesForGroup(gid).single()
+        val splits = dao.getSplitsForGroup(gid).filter { it.expenseId == exp.expenseId }
+        dao.insertExpenseWithSplits(
+            exp.copy(baseSubtotalCents = totalCents, totalAmountCents = totalCents, syncStatus = "PENDING"),
+            splits.map { it.copy(baseClaimedCents = totalCents / 2, finalOwedCents = totalCents / 2) }
+        )
+    }
+
+    private fun serverTotal(gid: String): Long? =
+        (server.records(gid)["expenses/exp_$gid"]?.fields?.get("totalAmountCents") as? Number)?.toLong()
+
+    @Test
+    fun `RJ_22 old backup, a trip left after the backup does not come back and the person is not re-added`() = runBlocking {
+        val gid = "grp_bk_left"
+        seedTripOnServer(groupId = gid, groupName = "Pondy", joinCode6 = "BK12LF", memberUids = listOf("uid_a", "uid_b"))
+        startAsBob()
+        val live = phoneCopy()
+        val backup = phoneCopy()
+        assertNotNull(backup.getGroupById(gid))
+
+        val leftAt = System.currentTimeMillis()
+        CloudGroupSyncRepository.syncGroupWithCloud(
+            context = context, dao = live, groupId = gid, localUserPhone10 = phoneB, localUserName = "Bob",
+            additionalDeletedMemberIds = mapOf("m_b_$gid" to leftAt),
+            additionalRemovedMemberPhones = mapOf(phoneB to leftAt),
+            isLocalMutation = true
+        )
+        assertEquals(listOf("uid_a"), server.groupDoc(gid)?.memberUids)
+
+        reinstallFromOldBackup()
+        assertNotNull(backup.getGroupById(gid), "The old backup still holds the trip")
+        CloudGroupSyncRepository.restoreAndSyncAllForVerifiedPhone(context, backup, phoneB, forceCloudDiscovery = true)
+
+        assertNull(backup.getGroupById(gid), "The trip left after the backup must be removed from the phone")
+        assertEquals(listOf("uid_a"), server.groupDoc(gid)?.memberUids)
+        val onServer = LedgerRecordCodec.join(gid, server.records(gid))!!
+        assertTrue(phoneB in onServer.removedMemberPhones)
+        assertTrue(onServer.members.none { it.userPhone == phoneB }, "Bob must not be re-added: ${onServer.members.map { it.name }}")
+    }
+
+    @Test
+    fun `RJ_23 old backup, an expense deleted after the backup stays deleted`() = runBlocking {
+        val gid = "grp_bk_del"
+        seedTripOnServer(groupId = gid, groupName = "Hampi", joinCode6 = "BK34DL", memberUids = listOf("uid_a", "uid_b"))
+        startAsBob()
+        val live = phoneCopy()
+        val backup = phoneCopy()
+
+        live.deleteExpense("exp_$gid")
+        CloudGroupSyncRepository.syncGroupWithCloud(
+            context = context, dao = live, groupId = gid, localUserPhone10 = phoneB, localUserName = "Bob",
+            additionalTombstones = mapOf("exp_$gid" to System.currentTimeMillis()),
+            isLocalMutation = true
+        )
+        assertEquals(true, server.records(gid)["expenses/exp_$gid"]?.fields?.get("deleted"))
+
+        reinstallFromOldBackup()
+        assertEquals(1, backup.getExpensesForGroup(gid).size, "The old backup still holds the expense")
+        CloudGroupSyncRepository.restoreAndSyncAllForVerifiedPhone(context, backup, phoneB, forceCloudDiscovery = true)
+
+        assertTrue(backup.getExpensesForGroup(gid).isEmpty(), "The deleted expense must not stay on the phone")
+        assertEquals(true, server.records(gid)["expenses/exp_$gid"]?.fields?.get("deleted"), "And must not be brought back on the server")
+    }
+
+    @Test
+    fun `RJ_24 old backup, an edit that was waiting to upload does not overwrite a newer edit`() = runBlocking {
+        val gid = "grp_bk_edit"
+        seedTripOnServer(groupId = gid, groupName = "Gokarna", joinCode6 = "BK56ED", memberUids = listOf("uid_a", "uid_b"))
+        startAsBob()
+        val live = phoneCopy()
+        val backup = phoneCopy()
+
+        // The backup is taken while a 9,000 edit is still waiting to upload.
+        editTotal(live, gid, 9_000L)
+        editTotal(backup, gid, 9_000L)
+        // The phone then uploads it and later changes the amount again to 10,000.
+        suspend fun syncLive() = CloudGroupSyncRepository.syncGroupWithCloud(
+            context = context, dao = live, groupId = gid, localUserPhone10 = phoneB, localUserName = "Bob", isLocalMutation = true
+        )
+        syncLive()
+        assertEquals(9_000L, serverTotal(gid))
+        editTotal(live, gid, 10_000L)
+        syncLive()
+        assertEquals(10_000L, serverTotal(gid))
+
+        reinstallFromOldBackup()
+        CloudGroupSyncRepository.setGroupPendingCloudPush(context, gid, true)
+        assertEquals(9_000L, backup.getExpensesForGroup(gid).single().totalAmountCents)
+        CloudGroupSyncRepository.restoreAndSyncAllForVerifiedPhone(context, backup, phoneB, forceCloudDiscovery = true)
+
+        assertEquals(10_000L, serverTotal(gid), "The newer amount must stay on the server")
+        val row = backup.getExpensesForGroup(gid).single()
+        assertEquals(10_000L, row.totalAmountCents, "The phone must take the newer amount")
+        assertEquals(10_000L, backup.getSplitsForGroup(gid).sumOf { it.finalOwedCents })
+    }
+
+    // ---- rc35: random join codes ------------------------------------------------------------------
+
+    @Test
+    fun `RJ_25 a new trip gets a random code that is not in its ID and cannot be worked out from it`() = runProfileTest {
+        val dao = newDb()
+        dao.upsertUserProfile(profileRow("Bob", phoneB))
+        val vm = newVm(dao, FakeAuth(null))
+        advanceUntilIdle()
+
+        val codes = LinkedHashSet<String>()
+        repeat(5) { i ->
+            Thread.sleep(900L) // the app ignores a second "create" within 800 ms
+            vm.createNewGroupWithContacts(name = "Trip $i", iconName = "Flight", memberDrafts = emptyList())
+            advanceUntilIdle()
+            val gid = vm.uiState.value.activeGroupId
+            val code = vm.getGroupJoinCode(gid)
+            assertTrue(Regex("^[2-9A-HJ-NP-Z]{6}$").matches(code), "Bad code: $code")
+            assertTrue(!gid.contains(code), "The code must not be part of the trip ID: $gid / $code")
+            assertTrue(code != CloudGroupSyncRepository.deriveGroupJoinCode6(gid), "The code must not be the one worked out from the ID")
+            assertEquals(code, vm.getGroupJoinCode(gid), "The code must stay the same once made")
+            codes += code
+        }
+        assertEquals(5, codes.size, "Five trips must get five different codes: $codes")
+    }
+
+    private fun storedCode(gid: String) = CloudGroupSyncRepository.loadLocalTombstones(context, gid).joinCode6
+
+    private fun serverMetaCode(gid: String) = LedgerRecordCodec.join(gid, server.records(gid))!!.joinCode6
+
+    @Test
+    fun `RJ_26 a phone that holds no code for a trip takes the server's random code and never overwrites it with a guess`() = runBlocking {
+        val gid = "g_random_code_trip"
+        seedTripOnServer(groupId = gid, groupName = "Varkala", joinCode6 = "RN7D2M", memberUids = listOf("uid_a", "uid_b"))
+        startAsBob()
+        val phone = phoneCopy()
+        assertEquals("RN7D2M", storedCode(gid))
+
+        reinstallFromOldBackup() // the trip is on the phone, but the phone no longer remembers its code
+        assertEquals("", storedCode(gid))
+        assertTrue(CloudGroupSyncRepository.deriveGroupJoinCode6(gid) != "RN7D2M")
+        CloudGroupSyncRepository.syncGroupWithCloud(
+            context = context, dao = phone, groupId = gid, localUserPhone10 = phoneB, localUserName = "Bob", isLocalMutation = true
+        )
+
+        assertEquals("RN7D2M", serverMetaCode(gid), "The server's code must not be replaced by one worked out from the ID")
+        assertEquals("RN7D2M", storedCode(gid), "The phone must learn the real code")
+    }
+
+    @Test
+    fun `RJ_27 a wrong code remembered on the phone is corrected from the server's trip record`() = runBlocking {
+        val gid = "g_wrong_code_trip"
+        seedTripOnServer(groupId = gid, groupName = "Alleppey", joinCode6 = "RN8E3P", memberUids = listOf("uid_a", "uid_b"))
+        startAsBob()
+        val phone = phoneCopy()
+        CloudGroupSyncRepository.recordLocalTombstones(context = context, groupId = gid, joinCode6 = "WR2G22")
+        assertEquals("WR2G22", storedCode(gid))
+
+        CloudGroupSyncRepository.restoreAndSyncAllForVerifiedPhone(context, phone, phoneB, forceCloudDiscovery = true)
+
+        assertEquals("RN8E3P", storedCode(gid))
+        assertEquals("RN8E3P", serverMetaCode(gid), "The wrong code must not reach the other phones")
+    }
 }

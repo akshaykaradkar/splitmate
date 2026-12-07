@@ -1527,7 +1527,7 @@ class SplitMateV2ZeroRegressionAndSyncTest {
         assertEquals("${code6.substring(0, 3)}-${code6.substring(3, 6)}", syncRepo.formatJoinCode6(code6))
         assertEquals(code6, syncRepo.normalizeJoinCode6(syncRepo.formatJoinCode6(code6).lowercase()))
 
-        // Verify createNewGroupWithContacts embeds _<CODE6> suffix in groupId (PA-7)
+        // rc35: a new trip gets a random code that is not part of its ID
         val vm = SplitMateViewModel(dao = null, ioDispatcher = testDispatcher)
         vm.completeOnboarding(
             name = "Akshay",
@@ -1549,7 +1549,8 @@ class SplitMateV2ZeroRegressionAndSyncTest {
         val gId = vm.uiState.value.activeGroupId
         val embeddedCode = vm.getGroupJoinCode(gId)
         assertEquals(6, embeddedCode.length)
-        assertTrue(gId.endsWith("_$embeddedCode"), "Created groupId ($gId) must embed _$embeddedCode suffix for PA-7 discovery")
+        assertTrue(embeddedCode.all { it in allowedAlphabet })
+        assertFalse(gId.contains(embeddedCode), "rc35: the join code must not be part of the trip ID ($gId)")
         assertEquals(syncRepo.formatJoinCode6(embeddedCode), vm.getFormattedGroupJoinCode(gId))
 
         val bundle = vm.exportGroupSyncPayload(gId)

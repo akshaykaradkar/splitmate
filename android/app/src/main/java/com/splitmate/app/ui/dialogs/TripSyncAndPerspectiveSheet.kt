@@ -259,7 +259,7 @@ fun TripSyncAndPerspectiveSheet(
             detectedClipboardCapsule = if (
                 extracted != null &&
                 extracted != exportBundle?.syncToken &&
-                extracted != com.splitmate.app.data.CloudGroupSyncRepository.deriveGroupJoinCode6(resolvedGroupId)
+                extracted != viewModel.getGroupJoinCode(resolvedGroupId)
             ) {
                 extracted
             } else {

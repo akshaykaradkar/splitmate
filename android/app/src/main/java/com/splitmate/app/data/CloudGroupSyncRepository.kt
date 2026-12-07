@@ -133,6 +133,21 @@ object CloudGroupSyncRepository {
     // 6-CHARACTER CROCKFORD BASE32 GROUP JOIN CODE ENGINE (PA-7)
     // =========================================================================
 
+    private val joinCodeRandom = java.security.SecureRandom()
+
+    /**
+     * rc35: the join code of a NEW trip. It is random and has nothing to do with the trip ID, so
+     * knowing a trip's ID no longer tells anyone its code. Trips made before rc35 keep the code
+     * they have (see [deriveGroupJoinCode6]), because every phone and the server already hold it.
+     */
+    fun newRandomJoinCode6(): String = buildString(6) {
+        repeat(6) { append(CROCKFORD_ALPHABET[joinCodeRandom.nextInt(CROCKFORD_ALPHABET.length)]) }
+    }
+
+    /**
+     * The code of a trip made before rc35: the last six characters of its ID, or a hash of the ID.
+     * Only a fallback now; a stored or server code always wins over it.
+     */
     fun deriveGroupJoinCode6(groupId: String, createdAtEpochMs: Long = 0L): String {
         val trimmed = groupId.trim()
         if (trimmed.isBlank()) return "234567"
@@ -1797,7 +1812,9 @@ object CloudGroupSyncRepository {
                     ?: members.firstOrNull()
                 orgM?.let { PhoneIdentityValidator.extractMemberPhone10(it.userPhone, it.upiId) }.orEmpty()
             }
-            val inferredCode6 = durableTombstones.joinCode6.ifBlank { deriveGroupJoinCode6(groupId) }
+            // rc35: only a code this phone really holds. When it holds none, the merge below takes the
+            // server's code; guessing one from the trip ID here would overwrite a random code.
+            val inferredCode6 = durableTombstones.joinCode6
 
             val hadPendingPush = isGroupPendingCloudPush(ctx, groupId) || hasPendingLocalEntities
             val hasExplicitMutation = rawExplicitMutation || hadPendingPush
@@ -2131,7 +2148,15 @@ object CloudGroupSyncRepository {
             val discoveredRefs = runCatching { cloudBridge.discover() }.getOrNull().orEmpty()
             val toJoin = ArrayList<CloudGroupRef>()
             for (ref in discoveredRefs) {
-                if (ref.groupId in localGroupIds) continue
+                if (ref.groupId in localGroupIds) {
+                    // rc35: the server's trip record holds the code the join rule checks. If this
+                    // phone remembers a different one, the server's is right.
+                    val serverCode = normalizeJoinCode6(ref.joinCode6)
+                    if (serverCode.length == 6 && loadLocalTombstones(ctxPre, ref.groupId).joinCode6 != serverCode) {
+                        recordLocalTombstones(context = ctxPre, groupId = ref.groupId, joinCode6 = serverCode)
+                    }
+                    continue
+                }
                 // rc31: a trip this phone remembers leaving is only skipped. Calling leave here let
                 // an old phone with a stale "I left" note remove the account from a trip that was
                 // re-joined on another phone. The real leave already ran when the person left.
