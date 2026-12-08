@@ -1091,4 +1091,58 @@ class SplitMateV250CloudRestoreJoinLeaveTest {
         assertEquals("RN8E3P", storedCode(gid))
         assertEquals("RN8E3P", serverMetaCode(gid), "The wrong code must not reach the other phones")
     }
+
+    // ---- rc36: cancelling a ticket, across two phones ---------------------------------------------
+
+    @Test
+    fun `RJ_28 a ticket cancelled on one phone shows as cancelled with the same amounts on the other, and so does the undo`() = runBlocking {
+        val gid = "g_cancel_two_phones"
+        seedTripOnServer(groupId = gid, groupName = "Goa", joinCode6 = "CN7D2M", memberUids = listOf("uid_a", "uid_b"))
+        startAsBob()
+        val phone1 = phoneCopy()
+        val phone2 = phoneCopy()
+        val expId = "exp_$gid"
+        suspend fun sync(dao: SplitMateDao, changedHere: Boolean) = CloudGroupSyncRepository.syncGroupWithCloud(
+            context = context, dao = dao, groupId = gid, localUserPhone10 = phoneB, localUserName = "Bob", isLocalMutation = changedHere
+        )
+        suspend fun write(dao: SplitMateDao, outcome: com.splitmate.app.TicketCancellation.Outcome) {
+            val r = (outcome as com.splitmate.app.TicketCancellation.Outcome.Ok).result
+            dao.insertExpenseWithSplits(r.expense.copy(syncStatus = "PENDING"), r.splits)
+        }
+        fun serverTotal() = (server.records(gid)["expenses/$expId"]?.fields?.get("totalAmountCents") as? Number)?.toLong()
+
+        // Phone 1 cancels the 8,000 ticket; 6,000 came back.
+        write(
+            phone1,
+            com.splitmate.app.TicketCancellation.cancel(
+                phone1.getExpensesForGroup(gid).single(), phone1.getSplitsForGroup(gid), 6_000L,
+                com.splitmate.app.TicketCancellation.Scope.FULL, System.currentTimeMillis()
+            )
+        )
+        sync(phone1, changedHere = true)
+        assertEquals(2_000L, serverTotal())
+
+        sync(phone2, changedHere = false)
+        val on2 = phone2.getExpensesForGroup(gid).single()
+        assertEquals(2_000L, on2.totalAmountCents)
+        assertTrue(com.splitmate.app.TicketCancellation.isFullyCancelled(on2), "phone 2 must see it as cancelled")
+        assertEquals(6_000L, com.splitmate.app.TicketCancellation.refundCents(on2))
+        assertEquals(listOf(1_000L, 1_000L), phone2.getSplitsForGroup(gid).map { it.finalOwedCents })
+
+        // Receiving it must not make phone 2 upload anything back.
+        server.resetWriteCount()
+        sync(phone2, changedHere = false)
+        assertEquals(0, server.writeCount)
+
+        // Phone 2 undoes it; phone 1 gets the original ticket back.
+        val members2 = phone2.getMembersForGroup(gid).mapTo(HashSet()) { it.memberId }
+        write(phone2, com.splitmate.app.TicketCancellation.undo(on2, phone2.getSplitsForGroup(gid), members2))
+        sync(phone2, changedHere = true)
+        assertEquals(8_000L, serverTotal())
+        sync(phone1, changedHere = false)
+        val back = phone1.getExpensesForGroup(gid).single()
+        assertEquals(8_000L, back.totalAmountCents)
+        assertEquals("", back.cancelInfo)
+        assertEquals(listOf(4_000L, 4_000L), phone1.getSplitsForGroup(gid).map { it.finalOwedCents })
+    }
 }

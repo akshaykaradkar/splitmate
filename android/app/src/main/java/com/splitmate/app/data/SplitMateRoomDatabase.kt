@@ -20,7 +20,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         TripPlanManifestEntity::class,
         ExpenseRevisionEntity::class
     ],
-    version = 10,
+    version = 11,
     exportSchema = false
 )
 abstract class SplitMateRoomDatabase : RoomDatabase() {
@@ -211,6 +211,17 @@ abstract class SplitMateRoomDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * rc36 (10 -> 11): one text column on `expenses` for cancelled tickets. Additive only:
+         * existing rows read as "" (not cancelled), so no money value changes. A copy of the
+         * database is taken before this migration runs.
+         */
+        val MIGRATION_10_11 = object : Migration(10, 11) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `expenses` ADD COLUMN `cancelInfo` TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
         fun getInstance(context: Context): SplitMateRoomDatabase {
             return INSTANCE ?: synchronized(this) {
                 // v2.3.4: keep a copy of the existing trips DB before the 7 -> 8 migration ever runs.
@@ -219,13 +230,14 @@ abstract class SplitMateRoomDatabase : RoomDatabase() {
                     PreUpgradeDatabaseBackup.snapshotOnce(context.applicationContext, "splitmate_native_room.db", "before_v2.3.4")
                     PreUpgradeDatabaseBackup.snapshotOnce(context.applicationContext, "splitmate_native_room.db", "before_v2.3.5")
                     PreUpgradeDatabaseBackup.snapshotOnce(context.applicationContext, "splitmate_native_room.db", "before_v2.4.0")
+                    PreUpgradeDatabaseBackup.snapshotOnce(context.applicationContext, "splitmate_native_room.db", "before_v2.4.0_rc36")
                 }
                 INSTANCE ?: Room.databaseBuilder(
                     context.applicationContext,
                     SplitMateRoomDatabase::class.java,
                     "splitmate_native_room.db"
                 )
-                    .addMigrations(MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10)
+                    .addMigrations(MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11)
                     .fallbackToDestructiveMigrationFrom(1, 2, 3)
                     .fallbackToDestructiveMigrationOnDowngrade()
                     .build()

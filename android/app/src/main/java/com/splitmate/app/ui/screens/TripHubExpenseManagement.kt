@@ -58,7 +58,11 @@ import com.splitmate.app.ui.formatIndianRupeesFromCents
  */
 class TripHubExpenseActions(
     val canModify: (ExpenseEntity) -> Boolean,
-    val openDetails: (ExpenseEntity) -> Unit
+    val openDetails: (ExpenseEntity) -> Unit,
+    /** rc36: opens the "Cancel this ticket?" dialog. */
+    val cancelTicket: (ExpenseEntity) -> Unit = {},
+    /** rc36: opens the "Undo the cancellation?" dialog. */
+    val undoCancellation: (ExpenseEntity) -> Unit = {}
 )
 
 /** Null outside [TripHubExpenseManagementHost]; cards then keep their legacy behaviour. */
@@ -74,13 +78,17 @@ fun TripHubExpenseManagementHost(
 ) {
     var detailExpenseId by rememberSaveable { mutableStateOf<String?>(null) }
     var editingExpenseId by rememberSaveable { mutableStateOf<String?>(null) }
+    var cancellingExpenseId by rememberSaveable { mutableStateOf<String?>(null) }
+    var undoingCancelExpenseId by rememberSaveable { mutableStateOf<String?>(null) }
 
     // Latest uiState is read through the lambdas so the static local never needs to change.
     val latestState by androidx.compose.runtime.rememberUpdatedState(uiState)
     val actions = remember(viewModel) {
         TripHubExpenseActions(
             canModify = { exp -> viewModel.canCurrentUserModifyExpense(exp, latestState) },
-            openDetails = { exp -> detailExpenseId = exp.expenseId }
+            openDetails = { exp -> detailExpenseId = exp.expenseId },
+            cancelTicket = { exp -> cancellingExpenseId = exp.expenseId },
+            undoCancellation = { exp -> undoingCancelExpenseId = exp.expenseId }
         )
     }
 
@@ -141,6 +149,30 @@ fun TripHubExpenseManagementHost(
                     onRestoreTotal = { cents -> viewModel.restoreExpenseTotal(exp.expenseId, cents) }
                 )
             }
+        )
+    }
+
+    // rc36: cancel a ticket / undo the cancellation.
+    cancellingExpenseId?.let { id -> uiState.expenses.find { it.expenseId == id } }?.let { exp ->
+        CancelTicketDialog(
+            expense = exp,
+            category = classifyGroupExpenseForTripHub(exp),
+            sharerCount = uiState.splits.count { it.expenseId == exp.expenseId && it.finalOwedCents > 0L },
+            onConfirm = { refundCents, wholeTicket ->
+                viewModel.cancelTicket(exp.expenseId, refundCents, wholeTicket)
+                cancellingExpenseId = null
+            },
+            onDismiss = { cancellingExpenseId = null }
+        )
+    }
+    undoingCancelExpenseId?.let { id -> uiState.expenses.find { it.expenseId == id } }?.let { exp ->
+        UndoTicketCancellationDialog(
+            expense = exp,
+            onConfirm = {
+                viewModel.undoTicketCancellation(exp.expenseId)
+                undoingCancelExpenseId = null
+            },
+            onDismiss = { undoingCancelExpenseId = null }
         )
     }
 
@@ -215,12 +247,23 @@ fun TripHubManageExpenseRow(
     }
 
     Column(modifier = modifier.fillMaxWidth()) {
+        // rc36: a cancelled ticket says so, with fare, refund and what is shared now.
+        if (expense != null) {
+            TicketCancellationNote(expense = expense, modifier = Modifier.padding(top = 6.dp))
+        }
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.End,
             verticalAlignment = Alignment.CenterVertically
         ) {
             if (actions != null && expense != null) {
+                TicketCancelActionButton(
+                    expense = expense,
+                    category = classifyGroupExpenseForTripHub(expense),
+                    enabled = canModify,
+                    onCancelTicket = { actions.cancelTicket(expense) },
+                    onUndoCancellation = { actions.undoCancellation(expense) }
+                )
                 TextButton(
                     onClick = { actions.openDetails(expense) },
                     shapes = ButtonDefaults.shapes(),

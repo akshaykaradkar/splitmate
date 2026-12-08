@@ -530,6 +530,8 @@ object CloudGroupSyncRepository {
                 // v2.4.0 P1: per-expense version + editor (omitted on unversioned rows).
                 if (e.rowVersion > 0L) put("rv", e.rowVersion)
                 e.rowUpdatedBy?.takeIf { it.isNotBlank() }?.let { put("rby", it) }
+                // rc36: cancelled-ticket details (omitted on normal expenses, so their JSON is unchanged).
+                e.cancelInfo.takeIf { it.isNotBlank() }?.let { put("cx", it) }
                 // v2.4.0 P2: quarantine flag. Never blocks the upload; the Money check shows it.
                 if (!com.splitmate.app.ExpenseSplitIntegrity.isConsistent(e, splitsByExpenseForEncode[e.expenseId].orEmpty())) put("q", true)
             })
@@ -696,7 +698,9 @@ object CloudGroupSyncRepository {
                             .takeIf { it.length == 10 },
                         // v2.4.0 P1: absent on apps older than v2.4.0 (reads as unversioned).
                         rowVersion = e.optLong("rv", 0L).coerceAtLeast(0L),
-                        rowUpdatedBy = e.optString("rby", "").trim().take(80).takeIf { it.isNotEmpty() }
+                        rowUpdatedBy = e.optString("rby", "").trim().take(80).takeIf { it.isNotEmpty() },
+                        // rc36: absent on normal expenses and on apps older than rc36; unreadable text is dropped.
+                        cancelInfo = e.optString("cx", "").takeIf { com.splitmate.app.TicketCancellation.decode(it) != null }.orEmpty()
                     )
                 )
             }

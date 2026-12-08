@@ -92,9 +92,9 @@ class RoomMigration9To10Test {
         val srcMain = listOf(File("src/main"), File("app/src/main")).firstOrNull { it.isDirectory }
         assumeTrue(srcMain != null)
         val db = File(srcMain, "java/com/splitmate/app/data/SplitMateRoomDatabase.kt").readText()
-        assertTrue(db.contains("version = 10"))
+        assertTrue(db.contains("version = 11"))
         assertTrue(db.contains("ExpenseRevisionEntity::class"))
-        assertTrue(db.contains("MIGRATION_8_9, MIGRATION_9_10)"))
+        assertTrue(db.contains("MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11)"))
         assertTrue(db.contains("\"before_v2.4.0\""))
         val dao = File(srcMain, "java/com/splitmate/app/data/SplitMateDao.kt").readText()
         val cascade = dao.substringAfter("suspend fun deleteGroupCascade(groupId: String) {").substringBefore("\n    }")

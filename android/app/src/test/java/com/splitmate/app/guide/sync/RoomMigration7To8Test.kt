@@ -141,10 +141,10 @@ class RoomMigration7To8Test {
         val srcMain = listOf(File("src/main"), File("app/src/main")).firstOrNull { it.isDirectory }
         assumeTrue(srcMain != null, "src/main not found from ${File(".").absolutePath}")
         val db = File(srcMain, "java/com/splitmate/app/data/SplitMateRoomDatabase.kt").readText()
-        assertTrue(db.contains("version = 10"))
+        assertTrue(db.contains("version = 11"))
         assertTrue(db.contains("TripGuidePackEntity::class"))
         assertTrue(db.contains("TripPlanManifestEntity::class"))
-        assertTrue(db.contains(".addMigrations(MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10)"))
+        assertTrue(db.contains(".addMigrations(MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11)"))
 
         val dao = File(srcMain, "java/com/splitmate/app/data/SplitMateDao.kt").readText()
         val cascade = dao.substringAfter("suspend fun deleteGroupCascade(groupId: String) {").substringBefore("\n    }")

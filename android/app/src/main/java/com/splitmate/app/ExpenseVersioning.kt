@@ -58,7 +58,10 @@ object ExpenseVersioning {
             expense.expenseCategory,
             expense.scheduledAtEpochMs ?: -1L,
             rows
-        ).joinToString("|")
+        ).joinToString("|") +
+            // rc36: a cancelled ticket is different content from a plain expense with the same amount.
+            // Nothing is added for normal expenses, so every hash recorded before rc36 still matches.
+            (TicketCancellation.infoOf(expense)?.let { "|cx:${it.scope.name}:${it.originalTotalCents}" } ?: "")
         val digest = MessageDigest.getInstance("SHA-256").digest(canonical.toByteArray(Charsets.UTF_8))
         return digest.take(16).joinToString("") { "%02x".format(it) }
     }

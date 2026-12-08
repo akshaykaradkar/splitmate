@@ -120,7 +120,13 @@ data class ExpenseEntity(
      */
     val rowVersion: Long = 0L,
     /** v2.4.0 P1: member id of the phone that produced [rowVersion] (tie-break + edit history). */
-    val rowUpdatedBy: String? = null
+    val rowUpdatedBy: String? = null,
+    /**
+     * rc36: "" for a normal expense. For a cancelled ticket, the fare and shares from before the
+     * cancellation (see [com.splitmate.app.TicketCancellation]). The expense's amount is then what
+     * the group lost (fare minus refund), so balances are right even on phones that ignore this field.
+     */
+    val cancelInfo: String = ""
 )
 
 /**

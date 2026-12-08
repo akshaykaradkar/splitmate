@@ -156,6 +156,8 @@ object LedgerRecordCodec {
                 e.categoryRef?.takeIf { it.isNotBlank() }?.let { put("categoryRef", it) }
                 e.createdByPhone?.takeIf { it.isNotBlank() }?.let { put("createdByPhone", it) }
                 if (e.rowVersion > 0L) put("rv", e.rowVersion)
+                // rc36: cancelling (or undoing) changes the record even when the amount stays the same.
+                e.cancelInfo.takeIf { it.isNotBlank() }?.let { put("cx", it) }
                 put("splits", splitsKeyArr)
             }.toString()
         }

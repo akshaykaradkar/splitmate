@@ -92,6 +92,7 @@ Additional Step 4 flows:
     - `amountCents`: int (`1`, satisfying the positive `amountCents` rule)
     - `j`: string (`""`)
     - `updatedAt`: server timestamp
+- Cancelled tickets (rc36): a cancelled ticket stays the same `expenses/{expenseId}` record. `totalAmountCents` and `splits` hold what the group lost (fare minus refund), split equally, so older builds compute the right balances. The fare and shares from before the cancellation travel inside `j` as the expense field `cx` (compact JSON; absent on normal expenses). No rules change.
 - `extras/{docId}`
   - `extras/meta`: `{ j: <JSON with group, joinCode6, organizerPhone10, deletedMemberIds, removedMemberPhones, organizerRolesByKey, optional customCategories & tripLifecycle, updatedAtEpochMs>, updatedAt }`
   - `extras/flight_<sanitizedPnr>` / `extras/train_<sanitizedPnr>`: `{ k: <pnr>, j: <snapshot JSON>, updatedAt }`

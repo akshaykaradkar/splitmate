@@ -4636,6 +4636,125 @@ class SplitMateViewModel(
         return existing.totalAmountCents
     }
 
+    /**
+     * rc36: cancels a booked ticket. [refundCents] is what came back; the rest of the fare is what
+     * the group lost, and it is split equally among everyone who shared the ticket (also when only
+     * some passengers cancelled, [wholeTicket] = false). Only the organizer, the payer or the person
+     * who logged it may do this. Returns true when the ticket was cancelled; otherwise the reason
+     * goes to the status banner.
+     */
+    fun cancelTicket(expenseId: String, refundCents: Long, wholeTicket: Boolean): Boolean {
+        val state = _uiState.value
+        val existing = state.expenses.find { it.expenseId == expenseId } ?: return false
+        if (!canCurrentUserModifyExpense(existing, state)) {
+            _uiState.update { it.copy(statusBannerMessage = com.splitmate.app.ExpenseEditPermission.READ_ONLY_REASON) }
+            return false
+        }
+        val outcome = com.splitmate.app.TicketCancellation.cancel(
+            expense = existing,
+            splits = state.splits,
+            refundCents = refundCents,
+            scope = if (wholeTicket) com.splitmate.app.TicketCancellation.Scope.FULL else com.splitmate.app.TicketCancellation.Scope.PARTIAL,
+            nowMs = System.currentTimeMillis(),
+            currentUserId = state.members.firstOrNull { it.groupId == existing.groupId && it.isCurrentUser }?.memberId
+        )
+        return applyCancellationOutcome(existing, outcome) { result ->
+            val people = result.splits.size
+            val each = result.splits.maxOfOrNull { it.finalOwedCents } ?: 0L
+            if (result.expense.totalAmountCents == 0L) {
+                "Ticket cancelled with a full refund. Nobody owes anything for it."
+            } else {
+                "Ticket cancelled. ${formatIndianRupeesFromCents(result.expense.totalAmountCents)} is shared by $people " +
+                    (if (people == 1) "person" else "people") + " (${formatIndianRupeesFromCents(each)} each)."
+            }
+        }
+    }
+
+    /** rc36: puts a cancelled ticket back as it was (fare and every share). Same permission as editing. */
+    fun undoTicketCancellation(expenseId: String): Boolean {
+        val state = _uiState.value
+        val existing = state.expenses.find { it.expenseId == expenseId } ?: return false
+        if (!canCurrentUserModifyExpense(existing, state)) {
+            _uiState.update { it.copy(statusBannerMessage = com.splitmate.app.ExpenseEditPermission.READ_ONLY_REASON) }
+            return false
+        }
+        val groupMembers = state.members.filter { it.groupId == existing.groupId }
+        val outcome = com.splitmate.app.TicketCancellation.undo(
+            expense = existing,
+            splits = state.splits,
+            knownMemberIds = groupMembers.mapTo(HashSet()) { it.memberId },
+            currentUserId = groupMembers.firstOrNull { it.isCurrentUser }?.memberId
+        )
+        return applyCancellationOutcome(existing, outcome) { result ->
+            "Cancellation undone. The ticket is back at ${formatIndianRupeesFromCents(result.expense.totalAmountCents)}."
+        }
+    }
+
+    private fun applyCancellationOutcome(
+        existing: ExpenseEntity,
+        outcome: com.splitmate.app.TicketCancellation.Outcome,
+        message: (com.splitmate.app.TicketCancellation.Result) -> String
+    ): Boolean {
+        val result = when (outcome) {
+            is com.splitmate.app.TicketCancellation.Outcome.Refused -> {
+                _uiState.update { it.copy(statusBannerMessage = outcome.reason) }
+                return false
+            }
+            is com.splitmate.app.TicketCancellation.Outcome.Ok -> outcome.result
+        }
+        com.splitmate.app.data.CloudGroupSyncRepository.setGroupPendingCloudPush(null, existing.groupId, true)
+        val updated = result.expense.copy(
+            syncStatus = if (dao != null || _uiState.value.isOfflineMode) "PENDING" else "SYNCED"
+        )
+        // Keep the saved ticket (boarding pass / train card) showing the same amount as the expense.
+        com.splitmate.app.data.PnrNetworkRepository.invalidateReconstructedFlightCacheForExpense(updated.expenseId)
+        val pnr = com.splitmate.app.data.PnrNetworkRepository.normalizePnrKey(updated.travelPnr)
+        runCatching {
+            if (pnr.length == 6) {
+                com.splitmate.app.data.PnrNetworkRepository.loadConfirmedFlightTicketResult(appContext, pnr)?.let { cached ->
+                    if (cached.totalFarePaise != updated.totalAmountCents) {
+                        com.splitmate.app.data.PnrNetworkRepository.saveConfirmedFlightTicketToVault(
+                            appContext,
+                            cached.copy(totalFarePaise = updated.totalAmountCents)
+                        )
+                    }
+                }
+            } else if (pnr.length == 10 && pnr.all { it.isDigit() }) {
+                com.splitmate.app.data.PnrNetworkRepository.loadPersistedPnrSnapshot(appContext, pnr)?.let { cached ->
+                    com.splitmate.app.data.PnrNetworkRepository.savePersistedPnrSnapshot(
+                        appContext,
+                        cached.copy(totalPayablePaiseOverride = updated.totalAmountCents)
+                    )
+                }
+            }
+        }
+        _uiState.update { curr ->
+            curr.copy(
+                expenses = curr.expenses.map { if (it.expenseId == updated.expenseId) updated else it },
+                splits = curr.splits.filterNot { it.expenseId == updated.expenseId } + result.splits,
+                statusBannerMessage = message(result)
+            )
+        }
+        viewModelScope.launch(ioDispatcher) {
+            val d = dao ?: return@launch
+            com.splitmate.app.data.ExpenseEditClock.record(appContext, listOf(updated.expenseId)) // version by edit time
+            d.insertExpenseWithSplits(updated, result.splits)
+            val normUserPhone = resolveEffectiveUserPhone10(d)
+            runCatching {
+                com.splitmate.app.data.CloudGroupSyncRepository.syncGroupWithCloud(
+                    context = null,
+                    dao = d,
+                    groupId = updated.groupId,
+                    localUserPhone10 = normUserPhone,
+                    localUserName = _uiState.value.currentUserName.ifBlank { "You" },
+                    isLocalMutation = true
+                )
+                refreshStateFromDaoSnapshot(d = d)
+            }
+        }
+        return true
+    }
+
     private fun persistExpenseTotal(existing: ExpenseEntity, totalCents: Long) {
         com.splitmate.app.data.CloudGroupSyncRepository.setGroupPendingCloudPush(null, existing.groupId, true)
         val updated = existing.copy(

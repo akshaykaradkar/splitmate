@@ -1461,7 +1461,10 @@ fun TripHomeScreen(
                         // v2.4.0 Trip Hub step 3: lead with what matters for where the trip is.
                         val phase = TripHubLayoutRules.phaseOf(
                             isEnded = tripLifecycleState == com.splitmate.app.data.TripLifecycleResolver.State.ENDED,
-                            scheduledMs = classifiedExpenses.map { scheduleOf(it.first) },
+                            // rc36: a fully cancelled ticket no longer decides where the trip is.
+                            scheduledMs = classifiedExpenses
+                                .filterNot { com.splitmate.app.TicketCancellation.isFullyCancelled(it.first) }
+                                .map { scheduleOf(it.first) },
                             nowMs = overviewNowMs
                         )
                         TripHubLayoutRules.overviewItems(

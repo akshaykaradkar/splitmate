@@ -1,0 +1,323 @@
+package com.splitmate.app
+
+import com.splitmate.app.data.CloudGroupLedgerDocument
+import com.splitmate.app.data.CloudGroupSyncRepository
+import com.splitmate.app.data.ExpenseEntity
+import com.splitmate.app.data.ExpenseGroupEntity
+import com.splitmate.app.data.ExpenseSplitEntity
+import com.splitmate.app.data.GroupMemberEntity
+import com.splitmate.app.data.cloud.LedgerRecordCodec
+import com.splitmate.app.ui.NewGroupMemberDraft
+import com.splitmate.app.ui.SplitMateViewModel
+import com.splitmate.app.ui.screens.TicketCancellationText
+import com.splitmate.app.ui.screens.TripHubBookingCategory
+import com.splitmate.app.ui.screens.TripHubLayoutRules
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.setMain
+import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNotEquals
+import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Test
+
+@OptIn(ExperimentalCoroutinesApi::class)
+@DisplayName("rc36: cancelling a booked ticket")
+class SplitMateV260TicketCancellationTest {
+
+    private val testDispatcher = StandardTestDispatcher()
+
+    @BeforeEach
+    fun setup() {
+        Dispatchers.setMain(testDispatcher)
+        CloudGroupSyncRepository.resetInMemoryStateForTests()
+    }
+
+    @AfterEach
+    fun tearDown() {
+        Dispatchers.resetMain()
+    }
+
+    private fun ticket(total: Long = 800_000L, id: String = "exp_t") = ExpenseEntity(
+        expenseId = id, groupId = "g", title = "Flight BLR to GOI", payerId = "m1",
+        baseSubtotalCents = total, taxCents = 0, tipCents = 0, totalAmountCents = total,
+        lockedMultiplier = 1.0, unassignedBaseCents = 0, currencyCode = "INR", lockedExchangeRate = 1.0,
+        expenseCategory = "FLIGHT", createdAt = 1_000L, scheduledAtEpochMs = 5_000L
+    )
+
+    private fun shares(vararg owed: Long, id: String = "exp_t") = owed.mapIndexed { i, c ->
+        ExpenseSplitEntity("${id}_sp_$i", id, "m${i + 1}", c, c)
+    }
+
+    private fun ok(o: TicketCancellation.Outcome) = (o as TicketCancellation.Outcome.Ok).result
+
+    private fun reason(o: TicketCancellation.Outcome) = (o as TicketCancellation.Outcome.Refused).reason
+
+    // ---- the money rule -------------------------------------------------------------------------
+
+    @Test
+    fun `TC_01 whole ticket cancelled, the part not refunded is shared equally by everyone who shared it`() {
+        val r = ok(TicketCancellation.cancel(ticket(), shares(200_000, 200_000, 200_000, 200_000), 600_000, TicketCancellation.Scope.FULL, 9_000L))
+        assertEquals(200_000L, r.expense.totalAmountCents)
+        assertEquals(200_000L, r.expense.baseSubtotalCents)
+        assertEquals(listOf(50_000L, 50_000L, 50_000L, 50_000L), r.splits.map { it.finalOwedCents })
+        assertEquals(setOf("m1", "m2", "m3", "m4"), r.splits.map { it.memberId }.toSet())
+        assertTrue(TicketCancellation.isFullyCancelled(r.expense))
+        assertEquals(600_000L, TicketCancellation.refundCents(r.expense))
+        assertEquals(800_000L, TicketCancellation.infoOf(r.expense)!!.originalTotalCents)
+    }
+
+    @Test
+    fun `TC_02 only some people cancelled, what the ticket still costs is shared equally by all of them`() {
+        val r = ok(TicketCancellation.cancel(ticket(), shares(200_000, 200_000, 200_000, 200_000), 300_000, TicketCancellation.Scope.PARTIAL, 9_000L))
+        assertEquals(500_000L, r.expense.totalAmountCents)
+        assertEquals(listOf(125_000L, 125_000L, 125_000L, 125_000L), r.splits.map { it.finalOwedCents })
+        assertTrue(TicketCancellation.isCancelled(r.expense))
+        assertFalse(TicketCancellation.isFullyCancelled(r.expense))
+    }
+
+    @Test
+    fun `TC_03 leftover paise are handed out so the shares always add up to the amount`() {
+        val r = ok(TicketCancellation.cancel(ticket(100_000), shares(33_334, 33_333, 33_333), 89_999, TicketCancellation.Scope.FULL, 9_000L))
+        assertEquals(10_001L, r.expense.totalAmountCents)
+        assertEquals(10_001L, r.splits.sumOf { it.finalOwedCents })
+        assertEquals(listOf(3_334L, 3_334L, 3_333L), r.splits.map { it.finalOwedCents }.sortedDescending())
+        assertEquals(3_334L, r.splits.first { it.memberId == "m1" }.finalOwedCents, "the payer takes a leftover paisa first")
+    }
+
+    @Test
+    fun `TC_04 unequal shares become equal, and a person with no share stays out`() {
+        val r = ok(TicketCancellation.cancel(ticket(), shares(500_000, 300_000, 0, 0), 700_000, TicketCancellation.Scope.FULL, 9_000L))
+        assertEquals(listOf("m1" to 50_000L, "m2" to 50_000L), r.splits.map { it.memberId to it.finalOwedCents })
+    }
+
+    @Test
+    fun `TC_05 no refund and full refund both work`() {
+        val none = ok(TicketCancellation.cancel(ticket(), shares(400_000, 400_000), 0, TicketCancellation.Scope.FULL, 9_000L))
+        assertEquals(800_000L, none.expense.totalAmountCents)
+        assertTrue(TicketCancellation.isCancelled(none.expense))
+        val all = ok(TicketCancellation.cancel(ticket(), shares(400_000, 400_000), 800_000, TicketCancellation.Scope.FULL, 9_000L))
+        assertEquals(0L, all.expense.totalAmountCents)
+        assertEquals(listOf(0L, 0L), all.splits.map { it.finalOwedCents })
+        assertTrue(ExpenseSplitIntegrity.isConsistent(all.expense, all.splits))
+    }
+
+    @Test
+    fun `TC_06 a refund bigger than the fare, a negative refund, a second cancel and a ticket nobody shares are refused`() {
+        val s = shares(400_000, 400_000)
+        assertEquals(TicketCancellation.REASON_REFUND_TOO_BIG, reason(TicketCancellation.cancel(ticket(), s, 800_001, TicketCancellation.Scope.FULL, 1L)))
+        assertEquals(TicketCancellation.REASON_REFUND_NEGATIVE, reason(TicketCancellation.cancel(ticket(), s, -1, TicketCancellation.Scope.FULL, 1L)))
+        assertEquals(TicketCancellation.REASON_NO_SHARERS, reason(TicketCancellation.cancel(ticket(), emptyList(), 1, TicketCancellation.Scope.FULL, 1L)))
+        val once = ok(TicketCancellation.cancel(ticket(), s, 100, TicketCancellation.Scope.FULL, 1L))
+        assertEquals(TicketCancellation.REASON_ALREADY_CANCELLED, reason(TicketCancellation.cancel(once.expense, once.splits, 100, TicketCancellation.Scope.FULL, 2L)))
+        assertEquals(TicketCancellation.REASON_NOT_CANCELLED, reason(TicketCancellation.undo(ticket(), s, setOf("m1", "m2"))))
+    }
+
+    @Test
+    fun `TC_07 undo puts back the exact fare, tax and unequal shares`() {
+        val original = ticket().copy(baseSubtotalCents = 700_000, taxCents = 100_000, lockedMultiplier = 1.142857)
+        val originalShares = shares(500_000, 300_000)
+        val cancelled = ok(TicketCancellation.cancel(original, originalShares, 600_000, TicketCancellation.Scope.FULL, 9_000L))
+        assertEquals(0L, cancelled.expense.taxCents)
+        val back = ok(TicketCancellation.undo(cancelled.expense, cancelled.splits, setOf("m1", "m2", "m3")))
+        assertEquals(original, back.expense)
+        assertEquals(originalShares.map { it.memberId to it.finalOwedCents }, back.splits.map { it.memberId to it.finalOwedCents })
+        assertFalse(TicketCancellation.isCancelled(back.expense))
+    }
+
+    @Test
+    fun `TC_08 undo after a full refund still knows who shared the ticket`() {
+        val cancelled = ok(TicketCancellation.cancel(ticket(), shares(400_000, 400_000), 800_000, TicketCancellation.Scope.FULL, 9_000L))
+        val back = ok(TicketCancellation.undo(cancelled.expense, cancelled.splits, setOf("m1", "m2")))
+        assertEquals(800_000L, back.expense.totalAmountCents)
+        assertEquals(listOf(400_000L, 400_000L), back.splits.map { it.finalOwedCents })
+    }
+
+    @Test
+    fun `TC_09 undo when someone from the original shares has left splits the fare equally among who is left`() {
+        val cancelled = ok(TicketCancellation.cancel(ticket(), shares(500_000, 200_000, 100_000), 500_000, TicketCancellation.Scope.FULL, 9_000L))
+        val back = ok(TicketCancellation.undo(cancelled.expense, cancelled.splits, setOf("m1", "m2")))
+        assertEquals(800_000L, back.expense.totalAmountCents)
+        assertEquals(listOf("m1" to 400_000L, "m2" to 400_000L), back.splits.map { it.memberId to it.finalOwedCents })
+    }
+
+    // ---- storage and sync -----------------------------------------------------------------------
+
+    @Test
+    fun `TC_10 unreadable or oversized cancellation text reads as not cancelled`() {
+        for (bad in listOf("", "  ", "{", "[]", "{\"s\":\"NOPE\",\"t\":5}", "{\"s\":\"FULL\"}", "{\"s\":\"FULL\",\"t\":-4}", "x".repeat(5_000))) {
+            assertNull(TicketCancellation.decode(bad), bad.take(30))
+            assertFalse(TicketCancellation.isCancelled(ticket().copy(cancelInfo = bad)))
+        }
+    }
+
+    @Test
+    fun `TC_11 a normal expense keeps the same fingerprint as before, a cancelled one gets a different one`() {
+        val plain = ticket(200_000)
+        val s = shares(100_000, 100_000)
+        // Recorded with the build before this change (rc35): must never move.
+        assertEquals(ExpenseVersioning.contentHash(plain, s), ExpenseVersioning.contentHash(plain.copy(cancelInfo = ""), s))
+        val cancelled = ok(TicketCancellation.cancel(ticket(), shares(400_000, 400_000), 600_000, TicketCancellation.Scope.FULL, 9_000L))
+        val sameMoneyNotCancelled = cancelled.expense.copy(cancelInfo = "")
+        assertNotEquals(
+            ExpenseVersioning.contentHash(sameMoneyNotCancelled, cancelled.splits),
+            ExpenseVersioning.contentHash(cancelled.expense, cancelled.splits)
+        )
+    }
+
+    private fun docWith(expense: ExpenseEntity, splits: List<ExpenseSplitEntity>) = CloudGroupLedgerDocument(
+        group = ExpenseGroupEntity("g", "Goa", "INR", "Flight", false, 1000L),
+        members = (1..4).map { GroupMemberEntity("m$it", "g", "P$it", "p$it", isCurrentUser = it == 1, userPhone = "987654321$it") },
+        expenses = listOf(expense),
+        splits = splits,
+        settlements = emptyList(),
+        updatedAtEpochMs = 3000L,
+        joinCode6 = "RN7D2M"
+    )
+
+    @Test
+    fun `TC_12 the cancellation travels with the expense through sync, and a normal expense's upload is unchanged`() {
+        val s = shares(200_000, 200_000, 200_000, 200_000)
+        val plainJson = CloudGroupSyncRepository.encodeGroupLedgerDocument(docWith(ticket(), s))
+        assertFalse(plainJson.contains("\"cx\""), "a normal expense must not gain a new field")
+
+        val c = ok(TicketCancellation.cancel(ticket(), s, 600_000, TicketCancellation.Scope.FULL, 9_000L))
+        val doc = docWith(c.expense, c.splits)
+        val decoded = CloudGroupSyncRepository.decodeGroupLedgerDocument(CloudGroupSyncRepository.encodeGroupLedgerDocument(doc))!!
+        assertEquals(c.expense.cancelInfo, decoded.expenses.single().cancelInfo)
+
+        val split = LedgerRecordCodec.split(doc)
+        val record = split.records.getValue("expenses/exp_t")
+        assertEquals(200_000L, record.fields["totalAmountCents"], "older builds read the amount and get the right balances")
+        val rejoined = LedgerRecordCodec.join("g", split.records)!!
+        assertEquals(c.expense.cancelInfo, rejoined.expenses.single().cancelInfo)
+        assertEquals(listOf(50_000L, 50_000L, 50_000L, 50_000L), rejoined.splits.map { it.finalOwedCents })
+
+        // Cancelling with no refund changes no amount, but must still be uploaded.
+        val noRefund = ok(TicketCancellation.cancel(ticket(), s, 0, TicketCancellation.Scope.FULL, 9_000L))
+        val before = LedgerRecordCodec.split(docWith(ticket(), s))
+        val after = LedgerRecordCodec.split(docWith(noRefund.expense, noRefund.splits))
+        assertTrue(LedgerRecordCodec.diff(before, after).any { it.path == "expenses/exp_t" })
+    }
+
+    @Test
+    fun `TC_13 garbage in the synced cancellation field is dropped, the amount is kept`() {
+        val json = CloudGroupSyncRepository.encodeGroupLedgerDocument(docWith(ticket(), shares(400_000, 400_000)))
+            .replace("\"expenseCategory\":\"FLIGHT\"", "\"expenseCategory\":\"FLIGHT\",\"cx\":\"not json\"")
+        assertTrue(json.contains("not json"))
+        val e = CloudGroupSyncRepository.decodeGroupLedgerDocument(json)!!.expenses.single()
+        assertEquals("", e.cancelInfo)
+        assertEquals(800_000L, e.totalAmountCents)
+    }
+
+    // ---- through the app ------------------------------------------------------------------------
+
+    private fun vmWithFlight(): Pair<SplitMateViewModel, String> {
+        val vm = SplitMateViewModel(dao = null, ioDispatcher = testDispatcher)
+        vm.completeOnboarding(name = "Akshay", avatarSeed = "Akshay", userPhone = "9876543210")
+        testDispatcher.scheduler.advanceUntilIdle()
+        vm.createNewGroupWithContacts(
+            name = "Goa",
+            iconName = "Flight",
+            memberDrafts = listOf(
+                NewGroupMemberDraft("Rahul", "9876543211"),
+                NewGroupMemberDraft("Sam", "9876543212"),
+                NewGroupMemberDraft("Priya", "9876543213")
+            )
+        )
+        testDispatcher.scheduler.advanceUntilIdle()
+        val members = vm.uiState.value.members.filter { it.groupId == vm.uiState.value.activeGroupId }
+        assertEquals(4, members.size)
+        vm.commitQuickEqualExpense(
+            title = "Flight BLR to GOI",
+            totalAmountCents = 800_000L,
+            selectedMemberIds = members.map { it.memberId },
+            payerMemberId = members.first { it.isCurrentUser }.memberId,
+            explicitCategory = "FLIGHT"
+        )
+        testDispatcher.scheduler.advanceUntilIdle()
+        return vm to vm.uiState.value.expenses.single { it.totalAmountCents == 800_000L }.expenseId
+    }
+
+    @Test
+    fun `TC_14 cancelling in the app changes everyone's balance to their share of the charge, and undo puts it back`() {
+        val (vm, id) = vmWithFlight()
+        val me = vm.uiState.value.members.first { it.groupId == vm.uiState.value.activeGroupId && it.isCurrentUser }.memberId
+        assertEquals(600_000L, vm.computeGroupMemberNetBalances()[me])
+
+        assertTrue(vm.cancelTicket(id, refundCents = 600_000L, wholeTicket = true))
+        testDispatcher.scheduler.advanceUntilIdle()
+        val st = vm.uiState.value
+        assertEquals(200_000L, st.expenses.single { it.expenseId == id }.totalAmountCents)
+        assertEquals(listOf(50_000L, 50_000L, 50_000L, 50_000L), st.splits.filter { it.expenseId == id }.map { it.finalOwedCents })
+        val net = vm.computeGroupMemberNetBalances()
+        assertEquals(150_000L, net[me], "paid 2,000 of charge, own share 500")
+        assertEquals(0L, net.values.sum(), "balances must still add up to zero")
+        assertEquals(setOf(-50_000L), net.filterKeys { it != me }.values.toSet())
+        assertTrue(st.statusBannerMessage.orEmpty().contains("each"), st.statusBannerMessage)
+
+        assertFalse(vm.cancelTicket(id, 1L, true), "already cancelled")
+        assertTrue(vm.undoTicketCancellation(id))
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertEquals(800_000L, vm.uiState.value.expenses.single { it.expenseId == id }.totalAmountCents)
+        assertEquals(600_000L, vm.computeGroupMemberNetBalances()[me])
+        assertEquals("", vm.uiState.value.expenses.single { it.expenseId == id }.cancelInfo)
+    }
+
+    @Test
+    fun `TC_15 a refund bigger than the fare is refused in the app and nothing changes`() {
+        val (vm, id) = vmWithFlight()
+        assertFalse(vm.cancelTicket(id, refundCents = 800_001L, wholeTicket = true))
+        assertEquals(800_000L, vm.uiState.value.expenses.single { it.expenseId == id }.totalAmountCents)
+        assertEquals(TicketCancellation.REASON_REFUND_TOO_BIG, vm.uiState.value.statusBannerMessage)
+    }
+
+    // ---- screen rules ---------------------------------------------------------------------------
+
+    @Test
+    fun `TC_16 a fully cancelled ticket is not shown as the next ticket, a partly cancelled one still is`() {
+        val s = shares(400_000, 400_000)
+        val live = ticket(id = "later").copy(scheduledAtEpochMs = 90_000_000L)
+        val soon = ticket(id = "soon").copy(scheduledAtEpochMs = 50_000_000L)
+        val soonShares = shares(400_000, 400_000, id = "soon")
+        val full = ok(TicketCancellation.cancel(soon, soonShares, 1, TicketCancellation.Scope.FULL, 1L)).expense
+        val part = ok(TicketCancellation.cancel(soon, soonShares, 1, TicketCancellation.Scope.PARTIAL, 1L)).expense
+        fun next(e: ExpenseEntity) = TripHubLayoutRules.overviewItems(
+            listOf(e to TripHubBookingCategory.FLIGHT, live to TripHubBookingCategory.FLIGHT),
+            { it.scheduledAtEpochMs ?: it.createdAt },
+            nowMs = 10_000_000L
+        ).first().first.expenseId
+        assertEquals("soon", next(soon))
+        assertEquals("later", next(full))
+        assertEquals("soon", next(part))
+        assertTrue(s.isNotEmpty())
+    }
+
+    @Test
+    fun `TC_17 typed refund amounts are read exactly, and anything odd is rejected`() {
+        assertEquals(0L, TicketCancellationText.parseRupeesToCents(""))
+        assertEquals(600_000L, TicketCancellationText.parseRupeesToCents("6,000"))
+        assertEquals(125_050L, TicketCancellationText.parseRupeesToCents("₹ 1250.50"))
+        assertEquals(10L, TicketCancellationText.parseRupeesToCents("0.1"))
+        assertEquals(700L, TicketCancellationText.parseRupeesToCents("7."))
+        for (bad in listOf("-5", "1.234", "abc", "1e3", "12 34.5.6", "9999999999")) {
+            assertNull(TicketCancellationText.parseRupeesToCents(bad), bad)
+        }
+    }
+
+    @Test
+    fun `TC_18 the preview says what each person pays before anything is changed`() {
+        assertEquals("Cancellation charge ₹2,000.00 · ₹500.00 each for 4 people", TicketCancellationText.previewLine(800_000, 600_000, 4, true))
+        assertEquals("Still costs ₹5,000.00 · ₹1,250.00 each for 4 people", TicketCancellationText.previewLine(800_000, 300_000, 4, false))
+        assertEquals("Full refund. Nobody will owe anything for this.", TicketCancellationText.previewLine(800_000, 800_000, 4, true))
+        assertTrue(TicketCancellationText.previewLine(100_000, 89_999, 3, true).contains("about "))
+        assertTrue(TicketCancellationText.isCancellable(TripHubBookingCategory.TRAIN))
+        assertFalse(TicketCancellationText.isCancellable(TripHubBookingCategory.FOOD))
+    }
+}

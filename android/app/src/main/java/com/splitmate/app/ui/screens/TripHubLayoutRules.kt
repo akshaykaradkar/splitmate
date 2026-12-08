@@ -59,20 +59,22 @@ object TripHubLayoutRules {
         nowMs: Long,
         maxRecent: Int = OVERVIEW_RECENT_COUNT,
         phase: TripPhase = TripPhase.BEFORE,
-        zone: java.time.ZoneId = java.time.ZoneId.systemDefault()
+        zone: java.time.ZoneId = java.time.ZoneId.systemDefault(),
+        /** rc36: a fully cancelled ticket is never "the next ticket" or part of today's plan. */
+        isCancelled: (ExpenseEntity) -> Boolean = { com.splitmate.app.TicketCancellation.isFullyCancelled(it) }
     ): List<Pair<ExpenseEntity, TripHubBookingCategory>> {
         val newestFirst = com.splitmate.app.ui.components.ExpenseOrdering
             .newestFirst<Pair<ExpenseEntity, TripHubBookingCategory>>({ it.first }, { it.first.createdAt })
         if (phase == TripPhase.AFTER) return all.sortedWith(newestFirst).take(maxRecent)
 
-        val tickets = all.filter { isTicket(it.second) }
+        val tickets = all.filter { isTicket(it.second) && !isCancelled(it.first) }
         val next = tickets
             .filter { scheduleMsOf(it.first) >= nowMs - RECENTLY_DEPARTED_GRACE_MS }
             .minByOrNull { scheduleMsOf(it.first) }
             ?: tickets.maxByOrNull { scheduleMsOf(it.first) }
         val today = if (phase == TripPhase.DURING) {
             val day = dayOf(nowMs, zone)
-            all.filter { dayOf(scheduleMsOf(it.first), zone) == day }
+            all.filter { dayOf(scheduleMsOf(it.first), zone) == day && !isCancelled(it.first) }
                 .sortedWith(
                     compareBy<Pair<ExpenseEntity, TripHubBookingCategory>> { if (isTicket(it.second)) 0 else 1 }
                         .then(com.splitmate.app.ui.components.ExpenseOrdering.chronological({ it.first }, { scheduleMsOf(it.first) }))
