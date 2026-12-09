@@ -99,6 +99,7 @@ object ExpenseCategoryCatalog {
     )
 
     const val MAX_CUSTOM_CATEGORIES = 40
+    const val CANCELLATION_CHARGE_TITLE = "Cancellation Charge"
     const val MAX_TITLE_LENGTH = 28
 
     private fun b(title: String, short: String, icon: String, group: ExpenseCategoryGroup, pnr: Boolean = false) =
@@ -163,6 +164,8 @@ object ExpenseCategoryCatalog {
         b("Tips", "Tips", "tips", ExpenseCategoryGroup.OTHER),
         b("Cash Withdrawal", "Cash", "atm", ExpenseCategoryGroup.OTHER),
         b("Fees & Charges", "Fees", "payments", ExpenseCategoryGroup.OTHER),
+        // rc37: what a cancelled ticket or booking cost after the refund.
+        b(CANCELLATION_CHARGE_TITLE, "Cancellation", "receipt", ExpenseCategoryGroup.OTHER),
         b("Miscellaneous", "Misc", "more", ExpenseCategoryGroup.OTHER)
     )
 

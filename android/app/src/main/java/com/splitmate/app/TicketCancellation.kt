@@ -60,6 +60,20 @@ object TicketCancellation {
 
     fun isCancelled(expense: ExpenseEntity): Boolean = decode(expense.cancelInfo) != null
 
+    /**
+     * rc37: title for a ticket that was already cancelled when it was added. The PNR is written in
+     * groups ("300-100-7642") on purpose: a cancelled PNR no longer exists, and an unbroken
+     * 10-digit number in a title makes the app treat the expense as a live train ticket.
+     */
+    fun cancelledTicketTitle(pnr: String): String {
+        val digits = pnr.filter { it.isDigit() }
+        return if (digits.length == 10) {
+            "Cancelled train ticket (PNR ${digits.substring(0, 3)}-${digits.substring(3, 6)}-${digits.substring(6)})"
+        } else {
+            "Cancelled ticket"
+        }
+    }
+
     fun isFullyCancelled(expense: ExpenseEntity): Boolean = decode(expense.cancelInfo)?.scope == Scope.FULL
 
     fun infoOf(expense: ExpenseEntity): Info? = decode(expense.cancelInfo)

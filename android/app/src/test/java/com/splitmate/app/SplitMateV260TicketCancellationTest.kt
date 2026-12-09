@@ -320,4 +320,82 @@ class SplitMateV260TicketCancellationTest {
         assertTrue(TicketCancellationText.isCancellable(TripHubBookingCategory.TRAIN))
         assertFalse(TicketCancellationText.isCancellable(TripHubBookingCategory.FOOD))
     }
+
+    // ---- rc37: a ticket that was already cancelled before it was added ---------------------------
+
+    @Test
+    fun `TC_19 an already cancelled ticket is added as cancelled, with the charge shared equally, and is never treated as a live train ticket`() {
+        val (vm, _) = vmWithFlight()
+        val gid = vm.uiState.value.activeGroupId
+        val members = vm.uiState.value.members.filter { it.groupId == gid }
+        val me = members.first { it.isCurrentUser }.memberId
+        val netBefore = vm.computeGroupMemberNetBalances()
+
+        assertTrue(vm.logCancelledTicket("3001007642", farePaidCents = 498_000L, refundCents = 450_000L, payerId = me, memberIds = members.map { it.memberId }))
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        val e = vm.uiState.value.expenses.single { TicketCancellation.isCancelled(it) }
+        assertEquals(48_000L, e.totalAmountCents)
+        assertEquals("Cancelled train ticket (PNR 300-100-7642)", e.title)
+        assertEquals(listOf(12_000L, 12_000L, 12_000L, 12_000L), vm.uiState.value.splits.filter { it.expenseId == e.expenseId }.map { it.finalOwedCents })
+        assertEquals(450_000L, TicketCancellation.refundCents(e))
+        assertEquals(498_000L, TicketCancellation.infoOf(e)!!.originalTotalCents)
+
+        // Not a live ticket: nothing may look the deleted PNR up again or draw a train card for it.
+        assertEquals("", e.travelPnr)
+        assertEquals("OTHER", e.expenseCategory)
+        assertEquals("builtin:Cancellation Charge", e.categoryRef)
+        val shownAs = com.splitmate.app.ui.screens.classifyGroupExpenseForTripHub(e)
+        assertFalse(TripHubLayoutRules.isTicket(shownAs), "shown as $shownAs")
+        assertNull(com.splitmate.app.ui.extractTravelTicketFromTitle(e.title)?.pnr?.takeIf { it.isNotBlank() })
+
+        val net = vm.computeGroupMemberNetBalances()
+        assertEquals(netBefore.getValue(me) + 36_000L, net[me], "paid 480 of charge, own share 120")
+        assertEquals(0L, net.values.sum())
+        assertTrue(vm.uiState.value.statusBannerMessage.orEmpty().startsWith("Cancelled ticket added."), vm.uiState.value.statusBannerMessage)
+    }
+
+    @Test
+    fun `TC_20 an already cancelled ticket with impossible amounts or nobody sharing is refused and nothing is added`() {
+        val (vm, _) = vmWithFlight()
+        val members = vm.uiState.value.members.filter { it.groupId == vm.uiState.value.activeGroupId }
+        val me = members.first { it.isCurrentUser }.memberId
+        val ids = members.map { it.memberId }
+        val count = vm.uiState.value.expenses.size
+        assertFalse(vm.logCancelledTicket("3001007642", 0L, 0L, me, ids))
+        assertFalse(vm.logCancelledTicket("3001007642", 100_000L, 100_001L, me, ids))
+        assertFalse(vm.logCancelledTicket("3001007642", 100_000L, -1L, me, ids))
+        assertFalse(vm.logCancelledTicket("3001007642", 100_000L, 100_000L, me, ids), "a full refund leaves nothing to split")
+        assertFalse(vm.logCancelledTicket("3001007642", 100_000L, 10_000L, me, emptyList()))
+        assertEquals(count, vm.uiState.value.expenses.size)
+    }
+
+    @Test
+    fun `TC_21 only the charge is known, it is entered as the fare with no refund, and the note does not invent a refund`() {
+        val (vm, _) = vmWithFlight()
+        val members = vm.uiState.value.members.filter { it.groupId == vm.uiState.value.activeGroupId }
+        assertTrue(vm.logCancelledTicket("", 48_000L, 0L, members.first().memberId, members.take(2).map { it.memberId }))
+        val e = vm.uiState.value.expenses.single { TicketCancellation.isCancelled(it) }
+        assertEquals("Cancelled ticket", e.title)
+        assertEquals(48_000L, e.totalAmountCents)
+        assertEquals(listOf(24_000L, 24_000L), vm.uiState.value.splits.filter { it.expenseId == e.expenseId }.map { it.finalOwedCents })
+        assertEquals("No refund recorded · ₹480.00 shared equally", TicketCancellationText.noteDetail(e, TicketCancellation.infoOf(e)!!))
+    }
+
+    @Test
+    fun `TC_22 the new category exists, and the form explains what is wrong with the amounts`() {
+        val cat = com.splitmate.app.ui.category.ExpenseCategoryCatalog.BUILT_IN.single { it.title == "Cancellation Charge" }
+        assertEquals(com.splitmate.app.ui.category.ExpenseCategoryGroup.OTHER, cat.group)
+        assertTrue(com.splitmate.app.ui.category.ExpenseCategoryIconKeys.isKnown(cat.iconKey))
+        assertEquals("builtin:Cancellation Charge", com.splitmate.app.ui.category.ExpenseCategoryRefs.refFor(cat))
+
+        assertNull(TicketCancellationText.cancelledTicketProblem(0L, 0L, 4, fareTyped = false), "an untouched form shows no error")
+        assertNull(TicketCancellationText.cancelledTicketProblem(498_000L, 450_000L, 4, fareTyped = true))
+        assertEquals("The refund cannot be more than the fare", TicketCancellationText.cancelledTicketProblem(100L, 101L, 4, true))
+        assertEquals("The whole fare was refunded, so there is nothing to split", TicketCancellationText.cancelledTicketProblem(100L, 100L, 4, true))
+        assertEquals("Pick at least one person who shares this", TicketCancellationText.cancelledTicketProblem(100L, 10L, 0, true))
+        assertEquals("Enter the fare as an amount, like 4980", TicketCancellationText.cancelledTicketProblem(null, 0L, 4, true))
+        assertEquals("Cancelled train ticket (PNR 300-100-7642)", TicketCancellation.cancelledTicketTitle(" 3001007642 "))
+        assertEquals("Cancelled ticket", TicketCancellation.cancelledTicketTitle("12345"))
+    }
 }

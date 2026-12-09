@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
@@ -87,12 +88,25 @@ object TicketCancellationText {
         return "$label ${formatIndianRupeesFromCents(left)} · $eachText for $people " + if (people == 1) "person" else "people"
     }
 
+    /** rc37: why an already-cancelled ticket cannot be added yet, or null when the amounts are fine. */
+    fun cancelledTicketProblem(fareCents: Long?, refundCents: Long?, sharers: Int, fareTyped: Boolean): String? = when {
+        fareCents == null -> "Enter the fare as an amount, like 4980"
+        refundCents == null -> "Enter the refund as an amount, like 4500"
+        !fareTyped -> null
+        fareCents <= 0L -> "The fare must be more than zero"
+        refundCents > fareCents -> "The refund cannot be more than the fare"
+        refundCents == fareCents -> "The whole fare was refunded, so there is nothing to split"
+        sharers <= 0 -> "Pick at least one person who shares this"
+        else -> null
+    }
+
     fun noteTitle(info: TicketCancellation.Info): String =
         if (info.scope == TicketCancellation.Scope.FULL) "Cancelled" else "Partly cancelled"
 
     /** "Fare ₹8,000 · Refund ₹6,000 · Charge ₹2,000 shared equally". */
     fun noteDetail(expense: ExpenseEntity, info: TicketCancellation.Info): String {
         val refund = TicketCancellation.refundCents(expense)
+        if (refund == 0L) return "No refund recorded · ${formatIndianRupeesFromCents(expense.totalAmountCents)} shared equally"
         val last = if (info.scope == TicketCancellation.Scope.FULL) "Charge" else "Now"
         return "Fare ${formatIndianRupeesFromCents(info.originalTotalCents)} · Refund ${formatIndianRupeesFromCents(refund)} · " +
             "$last ${formatIndianRupeesFromCents(expense.totalAmountCents)} shared equally"
@@ -332,6 +346,171 @@ fun CancelTicketDialogBody(
             ) {
                 Text(
                     text = TicketCancellationText.previewLine(fare, refund, sharerCount, wholeTicket),
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                )
+            }
+        }
+    }
+}
+
+/** One person in the "who paid / who shares" pickers of [LogCancelledTicketDialog]. */
+data class CancelledTicketPerson(val memberId: String, val name: String)
+
+/**
+ * rc37: adds a ticket that was already cancelled (its PNR is gone, so nothing can be looked up).
+ * Asks for the fare paid, the refund, who paid and who shares it. [onConfirm] gets paise amounts.
+ */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+fun LogCancelledTicketDialog(
+    pnr: String,
+    people: List<CancelledTicketPerson>,
+    defaultPayerId: String,
+    onConfirm: (farePaidCents: Long, refundCents: Long, payerId: String, memberIds: List<String>) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var fareText by rememberSaveable(pnr) { mutableStateOf("") }
+    var refundText by rememberSaveable(pnr) { mutableStateOf("") }
+    var payerId by rememberSaveable(pnr) { mutableStateOf(defaultPayerId) }
+    var sharerIds by rememberSaveable(pnr) { mutableStateOf(people.map { it.memberId }) }
+    val fare = TicketCancellationText.parseRupeesToCents(fareText)
+    val refund = TicketCancellationText.parseRupeesToCents(refundText)
+    val problem = TicketCancellationText.cancelledTicketProblem(fare, refund, sharerIds.size, fareTyped = fareText.isNotBlank())
+    val ready = problem == null && fare != null && fare > 0L && refund != null
+    val haptic = LocalHapticFeedback.current
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLowest,
+        title = {
+            Text(
+                text = "Add a cancelled ticket",
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.ExtraBold,
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.semantics { heading() }
+            )
+        },
+        text = {
+            LogCancelledTicketBody(
+                people = people,
+                fareText = fareText,
+                onFareTextChange = { fareText = it.take(14) },
+                refundText = refundText,
+                onRefundTextChange = { refundText = it.take(14) },
+                payerId = payerId,
+                onPayerChange = { payerId = it },
+                sharerIds = sharerIds,
+                onToggleSharer = { id -> sharerIds = if (id in sharerIds) sharerIds - id else sharerIds + id },
+                fare = fare,
+                refund = refund,
+                problem = problem
+            )
+        },
+        confirmButton = {
+            TextButton(
+                shapes = ButtonDefaults.shapes(),
+                enabled = ready,
+                onClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.Confirm)
+                    onConfirm(fare ?: 0L, refund ?: 0L, payerId, sharerIds)
+                }
+            ) {
+                Text(
+                    text = "Add",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = if (ready) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, shapes = ButtonDefaults.shapes()) {
+                Text("Not now", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurface)
+            }
+        }
+    )
+}
+
+/** What [LogCancelledTicketDialog] shows inside the dialog window. */
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+@Composable
+fun LogCancelledTicketBody(
+    people: List<CancelledTicketPerson>,
+    fareText: String,
+    onFareTextChange: (String) -> Unit,
+    refundText: String,
+    onRefundTextChange: (String) -> Unit,
+    payerId: String,
+    onPayerChange: (String) -> Unit,
+    sharerIds: List<String>,
+    onToggleSharer: (String) -> Unit,
+    fare: Long?,
+    refund: Long?,
+    problem: String?
+) {
+    Column(
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+        modifier = Modifier.verticalScroll(androidx.compose.foundation.rememberScrollState())
+    ) {
+        Text(
+            text = "A cancelled ticket can no longer be looked up, so enter the amounts. " +
+                "Whatever was not refunded is shared equally.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        OutlinedTextField(
+            value = fareText,
+            onValueChange = onFareTextChange,
+            label = { Text("Fare paid (₹)") },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+            modifier = Modifier.fillMaxWidth()
+        )
+        OutlinedTextField(
+            value = refundText,
+            onValueChange = onRefundTextChange,
+            label = { Text("Refund received (₹)") },
+            placeholder = { Text("0 if nothing came back") },
+            singleLine = true,
+            isError = problem != null,
+            supportingText = {
+                Text(problem ?: "If you only know the charge, enter it as the fare and leave this empty.")
+            },
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+            modifier = Modifier.fillMaxWidth()
+        )
+        Text("Who paid", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurface)
+        androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            people.forEach { p ->
+                FilterChip(
+                    selected = p.memberId == payerId,
+                    onClick = { onPayerChange(p.memberId) },
+                    label = { Text(p.name, style = MaterialTheme.typography.labelLarge) }
+                )
+            }
+        }
+        Text("Who shares it", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurface)
+        androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            people.forEach { p ->
+                FilterChip(
+                    selected = p.memberId in sharerIds,
+                    onClick = { onToggleSharer(p.memberId) },
+                    label = { Text(p.name, style = MaterialTheme.typography.labelLarge) }
+                )
+            }
+        }
+        if (problem == null && fare != null && fare > 0L && refund != null) {
+            Surface(
+                shape = MaterialTheme.shapes.medium,
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = TicketCancellationText.previewLine(fare, refund, sharerIds.size, wholeTicket = true),
                     style = MaterialTheme.typography.bodyMedium,
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.onSurface,

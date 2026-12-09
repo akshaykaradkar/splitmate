@@ -1679,7 +1679,12 @@ class SplitMateViewModel(
         explicitProviderName: String? = null,
         explicitScheduledAtEpochMs: Long? = null,
         categoryRef: String? = null,
-        customSharesByMemberId: Map<String, Long>? = null
+        customSharesByMemberId: Map<String, Long>? = null,
+        /**
+         * rc37: when set, the expense is saved as an already-cancelled ticket. [totalAmountCents] is
+         * the fare that was paid and this is the refund that came back; what is left is split equally.
+         */
+        cancelledWithRefundCents: Long? = null
     ) {
         if (totalAmountCents <= 0L) return
         val state = _uiState.value
@@ -1780,7 +1785,7 @@ class SplitMateViewModel(
             emptyList()
         }
 
-        val expenseEntity = ExpenseEntity(
+        val draftExpenseEntity = ExpenseEntity(
             expenseId = expenseId,
             groupId = state.activeGroupId,
             title = title.trim().ifBlank { if (validCustomShares != null) "Quick Split" else "Quick Equal Split" },
@@ -1806,7 +1811,7 @@ class SplitMateViewModel(
         )
         com.splitmate.app.ui.category.CustomExpenseCategoryStore.ensurePublished(appContext, state.activeGroupId, categoryRef)
 
-        val splitEntities = if (validCustomShares != null) {
+        val draftSplitEntities = if (validCustomShares != null) {
             chosenMembers.mapIndexedNotNull { idx, member ->
                 val share = validCustomShares[member.memberId] ?: 0L
                 if (share <= 0L) null else ExpenseSplitEntity(
@@ -1828,6 +1833,27 @@ class SplitMateViewModel(
                     finalOwedCents = alloc.finalCents,
                     plusOneCent = alloc.plusOneCent
                 )
+            }
+        }
+
+        val (expenseEntity, splitEntities) = if (cancelledWithRefundCents == null) {
+            draftExpenseEntity to draftSplitEntities
+        } else {
+            when (
+                val outcome = com.splitmate.app.TicketCancellation.cancel(
+                    expense = draftExpenseEntity,
+                    splits = draftSplitEntities,
+                    refundCents = cancelledWithRefundCents,
+                    scope = com.splitmate.app.TicketCancellation.Scope.FULL,
+                    nowMs = nowMs,
+                    currentUserId = currentUser?.memberId
+                )
+            ) {
+                is com.splitmate.app.TicketCancellation.Outcome.Ok -> outcome.result.expense to outcome.result.splits
+                is com.splitmate.app.TicketCancellation.Outcome.Refused -> {
+                    _uiState.update { it.copy(statusBannerMessage = outcome.reason) }
+                    return
+                }
             }
         }
 
@@ -4634,6 +4660,55 @@ class SplitMateViewModel(
             it.copy(statusBannerMessage = "${cleanDisplayExpenseTitle(existing.title)} set to ${formatIndianRupeesFromCents(sharesTotal)}")
         }
         return existing.totalAmountCents
+    }
+
+    /**
+     * rc37: logs a ticket that was already cancelled before it was ever added (its PNR is deleted
+     * by the railway, so it cannot be looked up). Saved under the "Cancellation Charge" category,
+     * marked cancelled, with what was not refunded split equally among [memberIds].
+     * Returns true when saved; otherwise the reason goes to the status banner.
+     */
+    fun logCancelledTicket(
+        pnr: String,
+        farePaidCents: Long,
+        refundCents: Long,
+        payerId: String,
+        memberIds: List<String>
+    ): Boolean {
+        val reason = when {
+            farePaidCents <= 0L -> "Enter the fare that was paid"
+            refundCents < 0L -> com.splitmate.app.TicketCancellation.REASON_REFUND_NEGATIVE
+            refundCents > farePaidCents -> com.splitmate.app.TicketCancellation.REASON_REFUND_TOO_BIG
+            refundCents == farePaidCents -> "The whole fare was refunded, so there is nothing to split"
+            memberIds.isEmpty() -> "Pick at least one person who shares this"
+            else -> null
+        }
+        if (reason != null) {
+            _uiState.update { it.copy(statusBannerMessage = reason) }
+            return false
+        }
+        val before = _uiState.value.expenses.mapTo(HashSet()) { it.expenseId }
+        commitQuickEqualExpense(
+            title = com.splitmate.app.TicketCancellation.cancelledTicketTitle(pnr),
+            totalAmountCents = farePaidCents,
+            selectedMemberIds = memberIds,
+            payerMemberId = payerId,
+            explicitCategory = "OTHER",
+            categoryRef = com.splitmate.app.ui.category.ExpenseCategoryRefs.builtin(
+                com.splitmate.app.ui.category.ExpenseCategoryCatalog.CANCELLATION_CHARGE_TITLE
+            ),
+            cancelledWithRefundCents = refundCents
+        )
+        val saved = _uiState.value.expenses.firstOrNull { it.expenseId !in before } ?: return false
+        val shares = _uiState.value.splits.filter { it.expenseId == saved.expenseId }
+        val each = shares.maxOfOrNull { it.finalOwedCents } ?: 0L
+        _uiState.update {
+            it.copy(
+                statusBannerMessage = "Cancelled ticket added. ${formatIndianRupeesFromCents(saved.totalAmountCents)} is shared by " +
+                    "${shares.size} " + (if (shares.size == 1) "person" else "people") + " (${formatIndianRupeesFromCents(each)} each)."
+            )
+        }
+        return true
     }
 
     /**

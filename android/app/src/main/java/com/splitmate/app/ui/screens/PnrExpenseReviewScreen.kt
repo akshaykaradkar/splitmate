@@ -554,7 +554,8 @@ class PnrReviewSessionController(
 
             fetchError = when {
                 fetched.isInvalidOrFlushedPnr ->
-                    "PNR $clean was reported invalid or flushed by CRIS (expired/past journey). You can still log ticket details manually below."
+                    "PNR $clean can't be found. The railway removes a PNR once the ticket is cancelled or the journey is over. " +
+                        "If it was cancelled, tap \"This ticket was cancelled\"; otherwise enter the ticket details below."
                 !fetched.isLiveVerified && existingMatch == null ->
                     "Live IRCTC server unreachable or rate-limited — paste your IRCTC SMS/PDF above or enter ticket details manually below."
                 else -> null
@@ -759,6 +760,8 @@ fun PnrExpenseReviewScreen(
     }
 
     var isSubmitting by remember { mutableStateOf(false) }
+    // rc37: "This ticket was cancelled" on a flushed PNR.
+    var showCancelledTicketDialog by remember { mutableStateOf(false) }
 
     val pnrInput = controller.pnrInput
     val isFetching = controller.isFetching
@@ -1684,6 +1687,40 @@ fun PnrExpenseReviewScreen(
                                 fontWeight = FontWeight.SemiBold,
                                 color = TactilePaperPassTokens.TerracottaWaitlistText,
                                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                            )
+                        }
+                    }
+
+                    // rc37: the railway deletes a cancelled ticket's PNR, so it comes back as "flushed".
+                    // Offer to add it as a cancelled ticket instead of typing a live one by hand.
+                    if (snapshot?.isInvalidOrFlushedPnr == true && selectedExistingExpense == null) {
+                        androidx.compose.material3.OutlinedButton(
+                            onClick = { if (!isSubmitting) showCancelledTicketDialog = true },
+                            shapes = ButtonDefaults.shapes(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                        ) {
+                            Text(
+                                text = "This ticket was cancelled",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontFamily = FigtreeFontFamily,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        if (showCancelledTicketDialog) {
+                            LogCancelledTicketDialog(
+                                pnr = snapshot.pnr,
+                                people = groupMembers.map { CancelledTicketPerson(it.memberId, if (it.isCurrentUser) "You" else it.name) },
+                                defaultPayerId = groupMembers.firstOrNull { it.isCurrentUser }?.memberId
+                                    ?: groupMembers.firstOrNull()?.memberId.orEmpty(),
+                                onConfirm = { fareCents, refundCents, payerId, memberIds ->
+                                    showCancelledTicketDialog = false
+                                    if (viewModel.logCancelledTicket(snapshot.pnr, fareCents, refundCents, payerId, memberIds)) {
+                                        onExpenseAdded()
+                                    }
+                                },
+                                onDismiss = { showCancelledTicketDialog = false }
                             )
                         }
                     }

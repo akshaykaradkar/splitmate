@@ -39,7 +39,7 @@ import java.io.File
  */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
-@Config(sdk = [34], qualifiers = "w412dp-h700dp-xxhdpi")
+@Config(sdk = [34], qualifiers = "w412dp-h900dp-xxhdpi")
 class Rc36TicketCancelScreenshotTest {
 
     @get:Rule
@@ -109,6 +109,30 @@ class Rc36TicketCancelScreenshotTest {
         compose.onNodeWithText("Whole ticket").assertExists()
         compose.onRoot().captureRoboImage("$outDir/cancel_dialog_$slug.png")
     }
+
+    /** rc37: the "Add a cancelled ticket" form's content. */
+    private fun addCancelled(mode: SplitMateThemeMode, slug: String) {
+        val people = listOf("You", "Rahul", "Sam", "Priya").mapIndexed { i, n -> com.splitmate.app.ui.screens.CancelledTicketPerson("m${i + 1}", n) }
+        themed(mode) {
+            Column(modifier = Modifier.padding(24.dp)) {
+                com.splitmate.app.ui.screens.LogCancelledTicketBody(
+                    people = people,
+                    fareText = "4980", onFareTextChange = {},
+                    refundText = "4500", onRefundTextChange = {},
+                    payerId = "m1", onPayerChange = {},
+                    sharerIds = people.map { it.memberId }, onToggleSharer = {},
+                    fare = 498_000L, refund = 450_000L, problem = null
+                )
+            }
+        }
+        compose.onNodeWithText("Cancellation charge ₹480.00 · ₹120.00 each for 4 people").assertExists()
+        compose.onNodeWithText("Who shares it").assertExists()
+        compose.onRoot().captureRoboImage("$outDir/add_cancelled_$slug.png")
+    }
+
+    @Test fun add_cancelled_buckwheat() = addCancelled(SplitMateThemeMode.SUNLIT_BUCKWHEAT, "buckwheat")
+
+    @Test fun add_cancelled_espresso() = addCancelled(SplitMateThemeMode.WARM_ESPRESSO_NIGHT, "espresso")
 
     @Test fun rows_buckwheat() = rows(SplitMateThemeMode.SUNLIT_BUCKWHEAT, "buckwheat")
 
