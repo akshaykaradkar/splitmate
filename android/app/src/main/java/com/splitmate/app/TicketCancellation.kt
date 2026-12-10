@@ -65,14 +65,27 @@ object TicketCancellation {
      * groups ("300-100-7642") on purpose: a cancelled PNR no longer exists, and an unbroken
      * 10-digit number in a title makes the app treat the expense as a live train ticket.
      */
-    fun cancelledTicketTitle(pnr: String): String {
+    fun cancelledTicketTitle(pnr: String, routeLabel: String = ""): String {
         val digits = pnr.filter { it.isDigit() }
+        // Letters, digits, spaces and dashes only, and never a run of digits long enough to read as a PNR.
+        val route = routeLabel.replace(Regex("[^A-Za-z0-9 -]"), " ").replace(Regex("\\d{6,}"), " ")
+            .replace(Regex("\\s+"), " ").trim().take(40)
+        val what = if (route.isNotEmpty()) "Cancelled train ticket $route" else "Cancelled train ticket"
         return if (digits.length == 10) {
-            "Cancelled train ticket (PNR ${digits.substring(0, 3)}-${digits.substring(3, 6)}-${digits.substring(6)})"
+            "$what (PNR ${digits.substring(0, 3)}-${digits.substring(3, 6)}-${digits.substring(6)})"
+        } else if (route.isNotEmpty()) {
+            what
         } else {
             "Cancelled ticket"
         }
     }
+
+    /**
+     * rc38: true when the railway itself shows every passenger of a looked-up ticket as cancelled
+     * (current status "CAN" / "CAN/MOD"). Such a PNR is still found for a while after cancelling.
+     */
+    fun allPassengersCancelled(currentStatuses: List<String>): Boolean =
+        currentStatuses.isNotEmpty() && currentStatuses.all { Regex("""\bCAN\b""").containsMatchIn(it.uppercase()) }
 
     fun isFullyCancelled(expense: ExpenseEntity): Boolean = decode(expense.cancelInfo)?.scope == Scope.FULL
 

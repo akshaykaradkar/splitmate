@@ -398,4 +398,51 @@ class SplitMateV260TicketCancellationTest {
         assertEquals("Cancelled train ticket (PNR 300-100-7642)", TicketCancellation.cancelledTicketTitle(" 3001007642 "))
         assertEquals("Cancelled ticket", TicketCancellation.cancelledTicketTitle("12345"))
     }
+
+    // ---- rc38: a cancelled PNR that the railway still returns (real answer for 3001309130) --------
+
+    /** The real answer on 9 Dec 2026, trimmed to the fields the app reads. It carries no names. */
+    private val cancelledButStillFoundJson = """
+        {"data":{"pnrResponse":{"pnr":"3001309130","trainNo":"11140","trainName":"HPT CSMT EXP","doj":"27-12-2026",
+        "quota":"GN","destinationDoj":"28-12-2026","from":"BDM","to":"CSMT","reservationUpto":"CSMT","boardingPoint":"BDM",
+        "class":"3A","chartPrepared":false,"passengerCount":4,"passengerStatus":[
+        {"number":1,"coach":"","berth":0,"bookingStatus":"GNWL  83","currentStatus":"CAN/MOD","currentStatusNew":"CAN/MOD"},
+        {"number":2,"coach":"","berth":0,"bookingStatus":"GNWL  84","currentStatus":"CAN/MOD","currentStatusNew":"CAN/MOD"},
+        {"number":3,"coach":"","berth":0,"bookingStatus":"GNWL  85","currentStatus":"CAN/MOD","currentStatusNew":"CAN/MOD"},
+        {"number":4,"coach":"","berth":0,"bookingStatus":"GNWL  86","currentStatus":"CAN/MOD","currentStatusNew":"CAN/MOD"}],
+        "cacheTime":"0001-01-01T00:00:00","error":null,"errorCode":0,"departureTime":"16:14","arrivalTime":"11:55",
+        "bookingFare":"0","ticketFare":"0","duration":"19:41"}}}
+    """.trimIndent()
+
+    @Test
+    fun `TC_23 a cancelled ticket the railway still returns is recognised as cancelled, a live ticket is not`() {
+        val out = com.splitmate.app.data.PnrNetworkRepository.parseConfirmTktApiJson("3001309130", cancelledButStillFoundJson, 1_800_000_000_000L)
+        val snap = (out as com.splitmate.app.data.PnrNetworkRepository.ConfirmTktParseOutcome.Success).snapshot
+        assertFalse(snap.isInvalidOrFlushedPnr, "this PNR is found, not flushed")
+        assertEquals(4, snap.structuredPassengers.size)
+        assertTrue(TicketCancellation.allPassengersCancelled(snap.structuredPassengers.map { it.currentStatus }), snap.structuredPassengers.toString())
+        assertEquals("HPT CSMT EXP", snap.trainName)
+
+        assertFalse(TicketCancellation.allPassengersCancelled(emptyList()))
+        assertFalse(TicketCancellation.allPassengersCancelled(listOf("CAN/MOD", "RAC  14")), "only some cancelled is not a cancelled ticket")
+        assertFalse(TicketCancellation.allPassengersCancelled(listOf("CNF B2 14", "GNWL  1", "RAC  15")))
+        assertFalse(TicketCancellation.allPassengersCancelled(listOf("CANT 12")), "must be the word CAN")
+        assertTrue(TicketCancellation.allPassengersCancelled(listOf("can", "CAN/MOD")))
+    }
+
+    @Test
+    fun `TC_24 adding it keeps the train and route in the name and is still never a live ticket`() {
+        val (vm, _) = vmWithFlight()
+        val members = vm.uiState.value.members.filter { it.groupId == vm.uiState.value.activeGroupId }
+        assertTrue(vm.logCancelledTicket("3001309130", 498_000L, 450_000L, members.first().memberId, members.map { it.memberId }, routeLabel = "HPT CSMT EXP BDM-CSMT"))
+        val e = vm.uiState.value.expenses.single { TicketCancellation.isCancelled(it) }
+        assertEquals("Cancelled train ticket HPT CSMT EXP BDM-CSMT (PNR 300-130-9130)", e.title)
+        assertEquals(48_000L, e.totalAmountCents)
+        assertEquals("", e.travelPnr)
+        assertEquals("OTHER", e.expenseCategory)
+        assertFalse(TripHubLayoutRules.isTicket(com.splitmate.app.ui.screens.classifyGroupExpenseForTripHub(e)))
+        assertNull(com.splitmate.app.ui.extractTravelTicketFromTitle(e.title)?.pnr?.takeIf { it.isNotBlank() })
+        // A route label can never smuggle a PNR-like number or odd characters into the name.
+        assertEquals("Cancelled train ticket Train x (PNR 300-130-9130)", TicketCancellation.cancelledTicketTitle("3001309130", "Train 3001309130 | x"))
+    }
 }

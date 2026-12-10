@@ -4673,7 +4673,9 @@ class SplitMateViewModel(
         farePaidCents: Long,
         refundCents: Long,
         payerId: String,
-        memberIds: List<String>
+        memberIds: List<String>,
+        /** rc38: train and route when the railway still returned them (e.g. "HPT CSMT EXP BDM-CSMT"). */
+        routeLabel: String = ""
     ): Boolean {
         val reason = when {
             farePaidCents <= 0L -> "Enter the fare that was paid"
@@ -4689,7 +4691,7 @@ class SplitMateViewModel(
         }
         val before = _uiState.value.expenses.mapTo(HashSet()) { it.expenseId }
         commitQuickEqualExpense(
-            title = com.splitmate.app.TicketCancellation.cancelledTicketTitle(pnr),
+            title = com.splitmate.app.TicketCancellation.cancelledTicketTitle(pnr, routeLabel),
             totalAmountCents = farePaidCents,
             selectedMemberIds = memberIds,
             payerMemberId = payerId,

@@ -554,7 +554,7 @@ class PnrReviewSessionController(
 
             fetchError = when {
                 fetched.isInvalidOrFlushedPnr ->
-                    "PNR $clean can't be found. The railway removes a PNR once the ticket is cancelled or the journey is over. " +
+                    "PNR $clean can't be found. A PNR is removed some time after the journey is over or the ticket is cancelled. " +
                         "If it was cancelled, tap \"This ticket was cancelled\"; otherwise enter the ticket details below."
                 !fetched.isLiveVerified && existingMatch == null ->
                     "Live IRCTC server unreachable or rate-limited — paste your IRCTC SMS/PDF above or enter ticket details manually below."
@@ -1691,10 +1691,32 @@ fun PnrExpenseReviewScreen(
                         }
                     }
 
-                    // rc37: the railway deletes a cancelled ticket's PNR, so it comes back as "flushed".
-                    // Offer to add it as a cancelled ticket instead of typing a live one by hand.
-                    if (snapshot?.isInvalidOrFlushedPnr == true && selectedExistingExpense == null) {
-                        androidx.compose.material3.OutlinedButton(
+                    // rc37 / rc38: a cancelled ticket shows up in one of two ways. Either the PNR is no
+                    // longer found ("flushed"), or it is still found with every passenger marked
+                    // cancelled (CAN/MOD) and no fare. Both offer "add it as a cancelled ticket".
+                    val cancelledOnRailway = snapshot != null && !snapshot.isInvalidOrFlushedPnr &&
+                        com.splitmate.app.TicketCancellation.allPassengersCancelled(snapshot.structuredPassengers.map { it.currentStatus })
+                    // Also offered whenever the ticket could not be looked up at all (no signal, the
+                    // nightly railway maintenance hour, typed in by hand): the person knows it was cancelled.
+                    if (snapshot != null && (cancelledOnRailway || !snapshot.isLiveVerified) && selectedExistingExpense == null) {
+                        if (cancelledOnRailway) {
+                            Surface(
+                                shape = MaterialTheme.shapes.medium,
+                                color = TactilePaperPassTokens.TerracottaWaitlistBg,
+                                border = androidx.compose.foundation.BorderStroke(1.dp, TactilePaperPassTokens.TerracottaWaitlistBorder),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = "The railway shows this ticket as cancelled. Add what it cost after the refund and it is shared equally.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontFamily = FigtreeFontFamily,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = TactilePaperPassTokens.TerracottaWaitlistText,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                                )
+                            }
+                        }
+                        androidx.compose.material3.Button(
                             onClick = { if (!isSubmitting) showCancelledTicketDialog = true },
                             shapes = ButtonDefaults.shapes(),
                             modifier = Modifier
@@ -1702,13 +1724,19 @@ fun PnrExpenseReviewScreen(
                                 .heightIn(min = 48.dp)
                         ) {
                             Text(
-                                text = "This ticket was cancelled",
+                                text = if (cancelledOnRailway) "Add as a cancelled ticket" else "This ticket was cancelled",
                                 style = MaterialTheme.typography.labelLarge,
                                 fontFamily = FigtreeFontFamily,
                                 fontWeight = FontWeight.Bold
                             )
                         }
                         if (showCancelledTicketDialog) {
+                            val routeLabel = if (cancelledOnRailway) {
+                                listOf(
+                                    snapshot.trainName,
+                                    listOf(snapshot.fromStation, snapshot.toStation).filter { it.isNotBlank() }.joinToString("-")
+                                ).filter { it.isNotBlank() }.joinToString(" ")
+                            } else ""
                             LogCancelledTicketDialog(
                                 pnr = snapshot.pnr,
                                 people = groupMembers.map { CancelledTicketPerson(it.memberId, if (it.isCurrentUser) "You" else it.name) },
@@ -1716,7 +1744,7 @@ fun PnrExpenseReviewScreen(
                                     ?: groupMembers.firstOrNull()?.memberId.orEmpty(),
                                 onConfirm = { fareCents, refundCents, payerId, memberIds ->
                                     showCancelledTicketDialog = false
-                                    if (viewModel.logCancelledTicket(snapshot.pnr, fareCents, refundCents, payerId, memberIds)) {
+                                    if (viewModel.logCancelledTicket(snapshot.pnr, fareCents, refundCents, payerId, memberIds, routeLabel)) {
                                         onExpenseAdded()
                                     }
                                 },
