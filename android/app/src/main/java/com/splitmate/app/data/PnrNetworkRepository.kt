@@ -1580,19 +1580,19 @@ object PnrNetworkRepository {
                 cleanPnr = cleanPnr,
                 fallbackTicket = fallbackTicket,
                 reasonLabel = "Server retry cooldown (${remSec}s) — Enter ticket details manually or wait",
-                cooldownRemainingSeconds = remSec
+                cooldownRemainingSeconds = remSec,
+                lookupFailure = com.splitmate.app.ui.PnrLookupFailure.RETRY_WAIT
             )
         }
 
-        // Check CRIS Nightly Maintenance Window (`23:30–00:30 IST`) — 0 network calls
-        if (isWithinCrisNightlyMaintenance(nowMs)) {
-            return cachedSnapshot?.copy(
-                sourceLabel = "CRIS nightly maintenance (23:30–00:30 IST) · Showing cached status",
+        // Railway nightly maintenance hour (23:30 to 00:30 IST).
+        // rc39: the lookup is no longer blocked outright. A ticket already saved on this phone is
+        // shown as it is without using the network (unless the person tapped Refresh). Otherwise the
+        // lookup is tried, and only a failed try is reported as "maintenance hour".
+        if (isWithinCrisNightlyMaintenance(nowMs) && cachedSnapshot != null && !forceManualRefresh) {
+            return cachedSnapshot.copy(
+                sourceLabel = "Railway maintenance hour (23:30–00:30 IST) · Showing saved status",
                 cooldownRemainingSeconds = 0
-            ) ?: buildUnverifiedManualFallbackSnapshot(
-                cleanPnr = cleanPnr,
-                fallbackTicket = fallbackTicket,
-                reasonLabel = "CRIS nightly maintenance (23:30–00:30 IST) — Enter ticket details or paste IRCTC SMS"
             )
         }
 
@@ -1849,6 +1849,21 @@ object PnrNetworkRepository {
             EncryptedPrefsProvider.getPnrVaultPrefs(it).also { p -> ensureVaultSchemaMigrated(p) }
         }
 
+        val inMaintenanceHour = isWithinCrisNightlyMaintenance(nowMs)
+
+        // rc39: with no internet there is nothing to try. Say so, and do not count it as a failed
+        // lookup (no retry wait, no use of the lookup allowance).
+        if (context != null && !CloudGroupSyncRepository.isInternetAvailable(context)) {
+            return cachedSnapshot?.takeIf { it.fromStation.isNotBlank() }?.copy(
+                sourceLabel = "No internet · Showing last known status (${cachedSnapshot.bookingStatusBadge})"
+            ) ?: buildUnverifiedManualFallbackSnapshot(
+                cleanPnr = cleanPnr,
+                fallbackTicket = fallbackTicket,
+                reasonLabel = "No internet connection",
+                lookupFailure = com.splitmate.app.ui.PnrLookupFailure.NO_INTERNET
+            )
+        }
+
         // STAGE 4: Dual Sliding-Window Global Token Bucket (3 / 1m burst + 8 / 10m sustained)
         val waitForTokenSec = tryAcquireGlobalRateLimitToken(prefs, nowMs)
         if (waitForTokenSec > 0) {
@@ -1859,7 +1874,8 @@ object PnrNetworkRepository {
                 cleanPnr = cleanPnr,
                 fallbackTicket = fallbackTicket,
                 reasonLabel = "Rate limit protected (wait ${waitForTokenSec}s) — Enter fare manually or paste IRCTC SMS",
-                cooldownRemainingSeconds = waitForTokenSec
+                cooldownRemainingSeconds = waitForTokenSec,
+                lookupFailure = com.splitmate.app.ui.PnrLookupFailure.TOO_MANY_LOOKUPS
             )
         }
 
@@ -1891,9 +1907,13 @@ object PnrNetworkRepository {
 
             when (tier1Outcome) {
                 is ConfirmTktParseOutcome.InvalidOrFlushed -> {
-                    clearNetworkFailureBackoff(prefs, cleanPnr)
-                    recordNegativeInvalidPnr(prefs, cleanPnr, tier1Outcome.errorMessage, nowMs)
-                    return buildInvalidOrFlushedPnrSnapshot(cleanPnr, tier1Outcome.errorMessage)
+                    // rc39: during the maintenance hour an error from the source may only mean the
+                    // railway is down. It is not remembered as "this PNR does not exist".
+                    if (!inMaintenanceHour) {
+                        clearNetworkFailureBackoff(prefs, cleanPnr)
+                        recordNegativeInvalidPnr(prefs, cleanPnr, tier1Outcome.errorMessage, nowMs)
+                        return buildInvalidOrFlushedPnrSnapshot(cleanPnr, tier1Outcome.errorMessage)
+                    }
                 }
                 is ConfirmTktParseOutcome.RateLimitedOrBlocked -> {
                     tripConfirmTktCircuitBreaker(prefs, nowMs)
@@ -1962,14 +1982,27 @@ object PnrNetworkRepository {
 
         if (cachedSnapshot != null && cachedSnapshot.fromStation.isNotBlank()) {
             return cachedSnapshot.copy(
-                sourceLabel = "Offline / No Signal · Showing Last Known Status (${cachedSnapshot.bookingStatusBadge})"
+                sourceLabel = if (inMaintenanceHour) {
+                    "Railway maintenance hour (23:30–00:30 IST) · Showing last known status (${cachedSnapshot.bookingStatusBadge})"
+                } else {
+                    "Offline / No Signal · Showing Last Known Status (${cachedSnapshot.bookingStatusBadge})"
+                }
             )
         }
 
         return buildUnverifiedManualFallbackSnapshot(
             cleanPnr = cleanPnr,
             fallbackTicket = fallbackTicket,
-            reasonLabel = "Live CRIS servers unreachable — Enter ticket fare & route manually or paste IRCTC SMS"
+            reasonLabel = if (inMaintenanceHour) {
+                "Railway maintenance hour (23:30–00:30 IST) — Enter ticket details or paste IRCTC SMS"
+            } else {
+                "Live CRIS servers unreachable — Enter ticket fare & route manually or paste IRCTC SMS"
+            },
+            lookupFailure = if (inMaintenanceHour) {
+                com.splitmate.app.ui.PnrLookupFailure.MAINTENANCE_HOUR
+            } else {
+                com.splitmate.app.ui.PnrLookupFailure.SOURCE_UNREACHABLE
+            }
         )
     }
 
@@ -2664,7 +2697,8 @@ object PnrNetworkRepository {
         cleanPnr: String,
         fallbackTicket: ParsedTravelTicket = ParsedTravelTicket(),
         reasonLabel: String = "Manual Ticket Entry Mode",
-        cooldownRemainingSeconds: Int = 0
+        cooldownRemainingSeconds: Int = 0,
+        lookupFailure: com.splitmate.app.ui.PnrLookupFailure = com.splitmate.app.ui.PnrLookupFailure.NONE
     ): LivePnrStatusSnapshot {
         val (resolvedPaxCount, existingPassengers) = parsePassengerEntriesFromCoachAndSeats(
             coachAndSeats = fallbackTicket.coachAndSeats,
@@ -2717,7 +2751,8 @@ object PnrNetworkRepository {
             isManualEntry = true,
             baseFarePaiseOverride = parsedFarePaise.takeIf { it > 0L },
             departureDate = fallbackTicket.departureDate,
-            cooldownRemainingSeconds = cooldownRemainingSeconds
+            cooldownRemainingSeconds = cooldownRemainingSeconds,
+            lookupFailure = lookupFailure
         )
     }
 

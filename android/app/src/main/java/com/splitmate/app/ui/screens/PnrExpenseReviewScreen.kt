@@ -556,8 +556,9 @@ class PnrReviewSessionController(
                 fetched.isInvalidOrFlushedPnr ->
                     "PNR $clean can't be found. A PNR is removed some time after the journey is over or the ticket is cancelled. " +
                         "If it was cancelled, tap \"This ticket was cancelled\"; otherwise enter the ticket details below."
+                // rc39: say the real reason (no internet, maintenance hour, wait N seconds, no answer).
                 !fetched.isLiveVerified && existingMatch == null ->
-                    "Live IRCTC server unreachable or rate-limited — paste your IRCTC SMS/PDF above or enter ticket details manually below."
+                    com.splitmate.app.data.PnrLookupFailureText.message(fetched.lookupFailure, fetched.cooldownRemainingSeconds)
                 else -> null
             }
             onCompleted?.invoke(fetched)

@@ -35,6 +35,21 @@ data class ParsedTravelTicket(
         get() = listOf(departureDate, departureTime).filter { it.isNotBlank() }.joinToString(" ")
 }
 
+/** rc39: the reason a PNR lookup returned no live ticket, so the screen can say it plainly. */
+enum class PnrLookupFailure {
+    NONE,
+    /** The phone has no internet connection. */
+    NO_INTERNET,
+    /** Tried during the railway's nightly maintenance hour (23:30 to 00:30 IST) and got no ticket. */
+    MAINTENANCE_HOUR,
+    /** The app's own limit on lookups in a short time; see `cooldownRemainingSeconds`. */
+    TOO_MANY_LOOKUPS,
+    /** A lookup of this PNR just failed and the app is waiting before trying again. */
+    RETRY_WAIT,
+    /** The PNR service did not answer (or refused). */
+    SOURCE_UNREACHABLE
+}
+
 data class LivePnrPassenger(
     val passengerNumber: String,
     val initialStatus: String,
@@ -81,7 +96,9 @@ data class LivePnrStatusSnapshot(
     val fetchedAtEpochMs: Long = 0L,
     val upstreamCacheEpochMs: Long = 0L,
     val isInvalidOrFlushedPnr: Boolean = false,
-    val cooldownRemainingSeconds: Int = 0
+    val cooldownRemainingSeconds: Int = 0,
+    /** rc39: why a lookup gave no live ticket ([PnrLookupFailure.NONE] when it worked or was not tried). */
+    val lookupFailure: PnrLookupFailure = PnrLookupFailure.NONE
 ) {
     /**
      * Official Indian Railways / IRCTC Tariff Classification:
